@@ -12,7 +12,7 @@
     estimated: '成分估算', partial: '部分估算', unavailable: '暂不可估算', loading: '读取中',
     unbound: '未绑定', 'lock-missing': '锁定失效', error: '读取失败',
     short: { estimated: '估算', partial: '部分', unavailable: '未知', loading: '读取中', unbound: '未绑定', 'lock-missing': '失效', error: '失败' },
-    context: '窗口占用', unknown: '未知', cache: '命中', usage: '占用', cacheFull: '缓存命中率', speed: '近期输出',
+    context: '窗口占用', unknown: '未知', weekly: '周额度', usage: '占用', cacheFull: '缓存命中率', speed: '近期输出',
     missingDetails: [
       '还没有可分类的文本。', '暂无可分类的文本，图片未计入。', '暂无可分类的文本，推理内容未计入。',
       '仅有元数据，缺少可分类的文本。', '暂无可识别的文本。', '压缩后缺少可还原的记录。',
@@ -38,7 +38,7 @@
     estimated: 'Text estimate', partial: 'Partial estimate', unavailable: 'No estimate', loading: 'Loading',
     unbound: 'Unbound', 'lock-missing': 'Lock unavailable', error: 'Read failed',
     short: { estimated: 'Est.', partial: 'Partial', unavailable: 'N/A', loading: 'Loading', unbound: 'Unbound', 'lock-missing': 'Missing', error: 'Error' },
-    context: 'Window used', unknown: 'Unknown', cache: 'Hit', usage: 'Used', cacheFull: 'Cache hit rate', speed: 'Recent output',
+    context: 'Window used', unknown: 'Unknown', weekly: 'Wk left', usage: 'Used', cacheFull: 'Cache hit rate', speed: 'Recent output',
     missingDetails: [
       'No classifiable text yet.', 'Only images, no classifiable text.', 'No classifiable text. Reasoning is excluded.',
       'Only metadata, no classifiable text.', 'No recognizable text.', 'History unavailable after compaction.',
@@ -67,7 +67,7 @@
       estimated: '成分估算', partial: '部分估算', unavailable: '暫時無法估算', loading: '讀取中',
       unbound: '未綁定', 'lock-missing': '鎖定失效', error: '讀取失敗',
       short: { estimated: '估算', partial: '部分', unavailable: '未知', loading: '讀取中', unbound: '未綁定', 'lock-missing': '失效', error: '失敗' },
-      context: '視窗用量', unknown: '未知', cache: '命中', usage: '用量', cacheFull: '快取命中率', speed: '近期輸出',
+      context: '視窗用量', unknown: '未知', weekly: '週餘', usage: '用量', cacheFull: '快取命中率', speed: '近期輸出',
       missingDetails: [
         '尚無可分類的文字。', '缺少可分類的文字，未計入圖片。', '缺少可分類的文字，未計入推理內容。',
         '只有中繼資料，缺少可分類的文字。', '沒有可辨識的文字。', '壓縮後缺少可還原的記錄。',
@@ -92,7 +92,7 @@
       estimated: '内訳の推定', partial: '一部推定', unavailable: '推定不可', loading: '読込中',
       unbound: '未接続', 'lock-missing': '固定先が見つかりません', error: '読み込み失敗',
       short: { estimated: '推定', partial: '一部', unavailable: '不明', loading: '読込中', unbound: '未接続', 'lock-missing': '固定失効', error: 'エラー' },
-      context: '使用率', unknown: '不明', cache: 'ヒット', usage: '使用', cacheFull: 'キャッシュヒット率', speed: '直近の出力',
+      context: '使用率', unknown: '不明', weekly: '週残', usage: '使用', cacheFull: 'キャッシュヒット率', speed: '直近の出力',
       missingDetails: [
         '分類できるテキストがありません。', '画像を除くと分類できるテキストがありません。', '推論を除くと分類できるテキストがありません。',
         'メタデータしかありません。', '認識できるテキストがありません。', '圧縮後の履歴を復元できません。',
@@ -117,7 +117,7 @@
       estimated: '구성 추정치', partial: '일부 추정', unavailable: '추정 불가', loading: '읽는 중',
       unbound: '미연결', 'lock-missing': '고정 세션 없음', error: '읽기 실패',
       short: { estimated: '추정', partial: '일부', unavailable: '미상', loading: '읽는 중', unbound: '미연결', 'lock-missing': '없음', error: '오류' },
-      context: '창 사용률', unknown: '알 수 없음', cache: '적중', usage: '사용', cacheFull: '캐시 적중률', speed: '최근 출력',
+      context: '창 사용률', unknown: '알 수 없음', weekly: '주간 잔여', usage: '사용', cacheFull: '캐시 적중률', speed: '최근 출력',
       missingDetails: [
         '분류할 텍스트가 없습니다.', '이미지를 제외하면 분류할 텍스트가 없습니다.', '추론을 제외하면 분류할 텍스트가 없습니다.',
         '메타데이터만 있습니다.', '인식할 수 있는 텍스트가 없습니다.', '압축 후 기록을 복원할 수 없습니다.',
@@ -142,7 +142,7 @@
       estimated: 'Estimación', partial: 'Estimación parcial', unavailable: 'Sin estimación', loading: 'Cargando',
       unbound: 'Sin vincular', 'lock-missing': 'Sesión no disponible', error: 'Error de lectura',
       short: { estimated: 'Est.', partial: 'Parcial', unavailable: 'N/D', loading: 'Cargando', unbound: 'Sin vínculo', 'lock-missing': 'Ausente', error: 'Error' },
-      context: 'Uso', unknown: 'Sin datos', cache: 'Acierto', usage: 'Uso', cacheFull: 'Aciertos de caché', speed: 'Salida reciente',
+      context: 'Uso', unknown: 'Sin datos', weekly: 'Sem.', usage: 'Uso', cacheFull: 'Aciertos de caché', speed: 'Salida reciente',
       missingDetails: [
         'Aún no hay texto que clasificar.', 'Sin texto clasificable. Se excluyen las imágenes.', 'Sin texto clasificable. Se excluye el razonamiento.',
         'Solo hay metadatos.', 'No se reconoce el texto.', 'No se pudo recuperar el historial tras la compactación.',
@@ -167,7 +167,7 @@
       estimated: 'Estimativa', partial: 'Estimativa parcial', unavailable: 'Sem estimativa', loading: 'Lendo',
       unbound: 'Sem vínculo', 'lock-missing': 'Sessão indisponível', error: 'Falha na leitura',
       short: { estimated: 'Est.', partial: 'Parcial', unavailable: 'N/D', loading: 'Lendo', unbound: 'Sem vínculo', 'lock-missing': 'Ausente', error: 'Erro' },
-      context: 'Uso', unknown: 'Sem dados', cache: 'Acerto', usage: 'Uso', cacheFull: 'Acertos de cache', speed: 'Saída recente',
+      context: 'Uso', unknown: 'Sem dados', weekly: 'Sem.', usage: 'Uso', cacheFull: 'Acertos de cache', speed: 'Saída recente',
       missingDetails: [
         'Ainda não há texto para classificar.', 'Sem texto classificável. Imagens não entram na conta.', 'Sem texto classificável. O raciocínio fica de fora.',
         'Há apenas metadados.', 'Nenhum texto reconhecido.', 'Não foi possível recuperar o histórico após a compactação.',
@@ -269,6 +269,7 @@
       speed: (speed == null ? '—' : speed < 0.1 ? '<0.1' : speed >= 10000 ? '10k+' :
         speed >= 100 ? speed.toFixed() : speed.toFixed(1)) + ' tok/s',
       cache: data.cacheHitRate == null ? '—' : share(data.cacheHitRate, 1),
+      weekly: data.weeklyRemaining == null ? '—' : share(data.weeklyRemaining, 100).replace(/\.0%$/, '%'),
       usage: data.used != null && data.capacity ? share(data.used, data.capacity, data.usageThreshold) : '—'
     };
   }
@@ -293,14 +294,14 @@
     }
     const m = metrics(data);
     const readouts = span('readouts');
-    const cache = span('cache');
-    cache.append(span('metric-label', t.cache), ' ' + m.cache);
+    const weekly = span('weekly');
+    weekly.append(span('metric-label', t.weekly), ' ' + m.weekly);
     const used = span('used');
     if (data.meterStatus === 'previous' || data.meterStatus === 'inherited') used.classList.add('historical');
     used.append(span('metric-label', t.usage), ' ',
       span(data.usageWarning ? 'usage-value usage-warning' : 'usage-value', m.usage));
     if (data.showSpeed) readouts.append(span('rate', m.speed));
-    if (data.showCache) readouts.append(cache);
+    if (data.showCache) readouts.append(weekly);
     if (data.showUsage) readouts.append(used);
     bar.append(readouts);
     if (data.segments) bar.append(stack(data.segments));
@@ -349,6 +350,13 @@
     const items = Array.from(bar.querySelectorAll('.readouts > span')).filter(el => el instanceof HTMLElement);
     for (const item of items) item.hidden = false;
     const fits = () => track ? layoutWidth(track) >= 60 : bar.scrollWidth <= bar.clientWidth;
+    // Keep the original two-character footprint before collapsing a metric.
+    const label = document.documentElement.lang === 'zh-CN'
+      ? bar.querySelector('.weekly')?.firstElementChild : null;
+    if (label) {
+      if (label.textContent !== zh.weekly) label.textContent = zh.weekly;
+      if (!fits()) label.textContent = '额度';
+    }
     if (!fits() && bar.classList.contains('locked')) bar.classList.add('compact');
     let first = 0;
     while (first < items.length && !fits()) items[first++].hidden = true;
@@ -489,9 +497,9 @@
       if (rate) rate.textContent = next.speed;
       refit = true;
     }
-    if (data.showCache && before.cache !== next.cache) {
-      const value = bar.querySelector('.cache')?.lastChild;
-      if (value) value.nodeValue = ' ' + next.cache;
+    if (data.showCache && before.weekly !== next.weekly) {
+      const value = bar.querySelector('.weekly')?.lastChild;
+      if (value) value.nodeValue = ' ' + next.weekly;
       refit = true;
     }
     if (data.showUsage) {

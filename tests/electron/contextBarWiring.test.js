@@ -54,6 +54,58 @@ test('a warm partial preview cannot make an old all-time cost current after a sw
   assert.equal(context.contextBarCostAfter, 0);
 });
 
+test('the strip reads only a fresh ordinary weekly window for the live local account', () => {
+  const week = { kind: 'weekly', limitId: 'codex', remainingPercent: 68, usedPercent: 32,
+    resetsAt: new Date(Date.now() + 86400000).toISOString() };
+  const active = { provider: 'codex', accountKey: 'local', status: 'ok', updatedAt: new Date().toISOString(),
+    windows: [{ kind: 'session', remainingPercent: 93 }, { ...week, additional: true, remainingPercent: 45 }, week] };
+  const device = { deviceId: 'pc', limits: { providers: [
+    { ...active, sourceDetail: 'managed', windows: [{ ...week, remainingPercent: 9 }] }, active
+  ] } };
+  const context = vm.createContext({
+    ...require('../../src/electron/renderer/accountIdentity'),
+    isProviderStale: require('../../src/shared/limits/core').isProviderStale,
+    settings: { deviceId: 'pc', limitProviders: 'codex' }, parseLimitProviders: value => value.split(','),
+    contextBarLiveKey: 'local', codexPresentationPendingAccountId: '',
+    latestStatsMatchCurrentSource: () => true,
+    latestStats: { devices: [{ deviceId: 'remote', limits: { providers: [{ ...active, windows: [] }] } }, device] }
+  });
+  vm.runInContext(snippet(main, 'function readContextBarWeeklyRemaining()', 'function installContextBar()'), context);
+  const read = () => context.readContextBarWeeklyRemaining();
+  assert.equal(read(), 68);
+  context.codexPresentationPendingAccountId = 'switch';
+  assert.equal(read(), null);
+  context.codexPresentationPendingAccountId = '';
+  for (const windows of [
+    [], [{ kind: 'session', remainingPercent: 50 }], [{ ...week, additional: true }],
+    [{ ...week, metric: 'credits' }], [{ ...week, limitId: 'extra' }], [week, week],
+    [{ ...week, resetsAt: new Date(1).toISOString() }], [{ ...week, remainingPercent: -1 }],
+    [{ ...week, remainingPercent: 101 }], [{ ...week, remainingPercent: null, usedPercent: null }]
+  ]) {
+    active.windows = windows;
+    assert.equal(read(), null);
+  }
+  active.windows = [{ ...week, remainingPercent: 0, usedPercent: 100 }];
+  assert.equal(read(), 0);
+  active.windows = [{ kind: 'weekly', usedPercent: 14.5 }];
+  assert.equal(read(), 85.5);
+  active.windows = [week];
+  for (const patch of [{ stale: true }, { updatedAt: new Date(1).toISOString() },
+    { status: 'error' }, { accountKey: 'changed' }, { sourceDetail: 'managed' }]) {
+    device.limits.providers[1] = { ...active, ...patch };
+    assert.equal(read(), null);
+  }
+  device.limits.providers[1] = active;
+  device.limits.providers.push({ ...active, accountKey: 'another' });
+  assert.equal(read(), null);
+  device.limits.providers.pop();
+  context.settings.limitsEnabled = false;
+  assert.equal(read(), null);
+  context.settings.limitsEnabled = true;
+  context.latestStatsMatchCurrentSource = () => false;
+  assert.equal(read(), null);
+});
+
 test('unmanaged local account changes invalidate the source even with no tray selection', () => {
   const configs = [];
   const context = vm.createContext({

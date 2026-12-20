@@ -9,7 +9,7 @@ const { createWindowLayer } = require('./windowLayer');
 /** @typedef {Extract<State,{visible:true}>} Visible */
 /** @typedef {{showSpeed?:boolean,showCache?:boolean,showUsage?:boolean,showUsageWarning?:boolean,usageThreshold?:number,showCompactionWarning?:boolean,compactionThreshold?:number}} Metrics */
 /** @typedef {Parameters<typeof placeBar>[2] & Metrics & {theme?:string,language?:string}} Options */
-/** @typedef {{electron:Pick<typeof import('electron'),'BrowserWindow'|'screen'|'nativeTheme'|'powerMonitor'>,logger?:(message:string)=>void,layerFactory?:typeof createWindowLayer,readCost?:()=>string|null}} Host */
+/** @typedef {{electron:Pick<typeof import('electron'),'BrowserWindow'|'screen'|'nativeTheme'|'powerMonitor'>,logger?:(message:string)=>void,layerFactory?:typeof createWindowLayer,readCost?:()=>string|null,readWeeklyRemaining?:()=>number|null}} Host */
 /** @typedef {(window:Electron.BrowserWindow)=>boolean} Guard */
 
 const categories = /** @type {const} */ (['toolOutput', 'user', 'assistant', 'toolCall', 'instructions']);
@@ -131,7 +131,7 @@ function activityData(current, prefs) {
     warning: prefs.showCompactionWarning !== false && compactions >= (prefs.compactionThreshold ?? 3) };
 }
 
-/** @typedef {ReturnType<typeof displayData> & {sessionCost?:string|null,activity?:ReturnType<typeof activityData>}} SurfaceData */
+/** @typedef {ReturnType<typeof displayData> & {weeklyRemaining?:number|null,sessionCost?:string|null,activity?:ReturnType<typeof activityData>}} SurfaceData */
 /** @typedef {SurfaceData & {card:boolean,width:number}} Payload */
 
 /**
@@ -312,6 +312,12 @@ function surface({ electron, logger }, card, onFailure, onResize, onTimeout) {
 
   return {
     show, close, park, check, window: () => win, width: () => paintedWidth,
+    /** @param {number|null} percent */
+    refreshWeekly(percent) {
+      if (!data || data.card || data.weeklyRemaining === percent) return;
+      data = { ...data, weeklyRemaining: percent };
+      paint();
+    },
     /** @param {string|null} cost */
     refreshCost(cost) {
       if (!data?.card || data.sessionCost === cost) return;
@@ -351,6 +357,7 @@ function createContextBarOverlay(host) {
   let rateVisible = false;
   let hoverTicks = 0;
   let costTicks = 0;
+  let weeklyTicks = 0;
   let lastWidth = 0;
   let lastGeometry = '';
   let lastTopCheck = 0;
@@ -620,6 +627,15 @@ function createContextBarOverlay(host) {
     try { return host.readCost(); } catch { return null; }
   }
 
+  function readWeekly() {
+    // Keep the existing middle-slot preference for already installed profiles.
+    if (!state?.analysis || options.showCache === false) return null;
+    try {
+      const value = host.readWeeklyRemaining?.();
+      return typeof value === 'number' && value >= 0 && value <= 100 ? value : null;
+    } catch { return null; }
+  }
+
   function draw() {
     if (!state || !layout) return;
     const { bar, visible } = layout;
@@ -629,7 +645,7 @@ function createContextBarOverlay(host) {
     rateVisible = data.tokPerSec != null;
     const follow = state.layer && getLayer();
     if (!follow && state.layer?.background) return hide();
-    strip.show(bar, data, follow ? alignStrip : null, !!landing);
+    strip.show(bar, { ...data, weeklyRemaining: readWeekly() }, follow ? alignStrip : null, !!landing);
     watchMovement(follow && state.layer && !state.layer.background && state.mode === 'auto' &&
       !options.manual && state.anchor && state.analysis ? state.layer.windowId : '');
     if (hoverTicks === 3) {
@@ -656,6 +672,11 @@ function createContextBarOverlay(host) {
   function tick() {
     if (!layout || dragTimer || followDrag()) return;
     if (!strip.check()) { if (hoverTicks) leave(); return; }
+    // A quota update or reset need not change the current transcript.
+    if (++weeklyTicks >= 10) {
+      weeklyTicks = 0;
+      strip.refreshWeekly(readWeekly());
+    }
     if (!overStrip(layout.bar) || (state?.layer && layer &&
       !clear({ ...state.layer, rect: state.rect }, paintedBar(layout.bar), true))) {
       if (hoverTicks) leave();

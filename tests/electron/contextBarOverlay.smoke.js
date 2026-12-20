@@ -21,7 +21,9 @@ async function run() {
   const rect = screen.dipToScreenRect(null, workArea);
   const errors = [];
   const cursor = { x, y };
+  let weeklyRemaining = 68;
   const overlay = createContextBarOverlay({
+    readWeeklyRemaining: () => weeklyRemaining,
     electron: {
       nativeTheme,
       screen: {
@@ -82,7 +84,7 @@ async function run() {
         assert.deepEqual(result.overflow, [], name + ': ' + result.overflow);
         if (type === 'strip' && name === 'window') {
           assert.equal(result.readouts.length, 3);
-          assert.deepEqual(result.labels.map(([text]) => text), ['命中', '占用']);
+          assert.deepEqual(result.labels.map(([text]) => text), ['周额度', '占用']);
           assert.ok(result.labels.every(([, weight]) => weight > Number(result.readouts[0][0])));
         }
         for (const style of result.readouts) {
@@ -136,7 +138,7 @@ async function run() {
     const text = await snapshot(name, 'strip');
     if (analysis?.counts && !locked) assert.doesNotMatch(text, /自动|部分|Auto|Partial/);
     if (name === 'window') {
-      for (const label of ['47.2 tok/s', '97.5%', '50.0%']) assert.ok(text.includes(label), text);
+      for (const label of ['47.2 tok/s', '68%', '50.0%']) assert.ok(text.includes(label), text);
     }
     if (options.compact) {
       assert.equal(text.trim(), '', name + ': no numeric labels on compact strips');
@@ -144,6 +146,7 @@ async function run() {
     const bounds = BrowserWindow.getAllWindows()[0].getBounds();
     Object.assign(cursor, { x: bounds.x + bounds.width - 24, y: bounds.y + 12 });
     const detail = await snapshot(name, 'card');
+    if (name === 'window') assert.ok(detail.includes('缓存命中率') && detail.includes('97.5%'), detail);
     if (locked) assert.ok(detail.includes(suffix));
     if (options.compact) {
       assert.ok(detail.includes('tok/s') && detail.includes('97.5%'), detail);
@@ -210,6 +213,7 @@ async function run() {
     await strip.webContents.executeJavaScript(`window.originalStrip = document.querySelector('.strip');
       window.originalTrack = document.querySelector('.track');
       window.originalAssistant = originalTrack.querySelector('.color-2'); true`);
+    weeklyRemaining = 73.5;
     overlay.show({ ...target, status:'estimated', analysis:{ ...sample,
       counts:{ ...sample.counts, user:0, assistant:7995 },
       metrics:{ ...sample.metrics, cacheHitRate:0.812 } } });
@@ -217,7 +221,8 @@ async function run() {
     assert.ok(await strip.webContents.executeJavaScript(`
       originalStrip.isConnected && originalTrack.isConnected && originalAssistant.isConnected &&
       !originalTrack.querySelector('.color-1') && originalAssistant.style.flexGrow === '7995' &&
-      originalStrip.querySelector('.cache').textContent.includes('81.2%')`));
+      originalStrip.querySelector('.weekly').textContent.includes('73.5%')`));
+    weeklyRemaining = 68;
     overlay.show({ ...target, status:'estimated', analysis:sample });
     await wait(80);
     assert.ok(await strip.webContents.executeJavaScript(`
@@ -231,7 +236,7 @@ async function run() {
       return {
         text: value?.textContent, value: value ? getComputedStyle(value).color : color('.used'),
         label: color('.used .metric-label'), ink: color('.rate'),
-        cacheLabel: color('.cache .metric-label'), cache: color('.cache'),
+        weeklyLabel: color('.weekly .metric-label'), weekly: color('.weekly'),
         width: document.querySelector('.track').getBoundingClientRect().width
       };
     })()`);
@@ -255,7 +260,7 @@ async function run() {
       assert.equal(normalValue, normal.ink);
       assert.deepEqual(normal, warning);
     }
-    const levels = [[], ['used'], ['cache', 'used'], ['rate', 'cache', 'used']];
+    const levels = [[], ['used'], ['weekly', 'used'], ['rate', 'weekly', 'used']];
     for (const [width, count] of [[370, 3], [270, 2], [180, 1], [110, 0], [84, 0], [180, 1], [270, 2], [370, 3]]) {
       const resized = screen.dipToScreenRect(null, { x: x + 10, y: y + height - 56, width, height: 28 });
       overlay.show({ ...target, anchor: resized, status: 'estimated', analysis: sample });
@@ -285,7 +290,7 @@ async function run() {
         visible: [...document.querySelectorAll('.readouts > span')].filter(el => el.checkVisibility()).map(el => el.className),
         viewport: innerWidth, pill: document.querySelector('.strip').getBoundingClientRect().toJSON()
       })`);
-      assert.deepEqual(result.visible, ['rate', 'cache', 'used'].filter((_, i) => mask & (1 << i)));
+      assert.deepEqual(result.visible, ['rate', 'weekly', 'used'].filter((_, i) => mask & (1 << i)));
       assert.ok(Math.abs(result.pill.right - result.viewport) <= 1);
       if (mask === 0) {
         assert.equal(Math.round(result.pill.width), 160);
@@ -300,7 +305,7 @@ async function run() {
       await wait(100);
       const single = await strip.webContents.executeJavaScript(
         "[...document.querySelectorAll('.readouts > span')].filter(el => el.checkVisibility()).map(el => el.className)");
-      assert.deepEqual(single, mask & 4 ? ['used'] : mask & 2 ? ['cache'] : mask & 1 ? ['rate'] : [], 'mask ' + mask);
+      assert.deepEqual(single, mask & 4 ? ['used'] : mask & 2 ? ['weekly'] : mask & 1 ? ['rate'] : [], 'mask ' + mask);
       overlay.show({ ...target, status: 'estimated', analysis: sample });
     }
     overlay.show({ ...target, status: 'partial', analysis: { ...sample, context: null } });

@@ -150,7 +150,7 @@ const analysis = {
 };
 const state = { ...target, visible: true, status: 'partial', analysis, title: 'private' };
 
-function fixture(t, layerFactory, readCost) {
+function fixture(t, layerFactory, readCost, readWeeklyRemaining) {
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: time });
   const windows = [];
   const cursor = { x: 440, y: 720 };
@@ -195,10 +195,38 @@ function fixture(t, layerFactory, readCost) {
     isDestroyed() { return !!this.destroyed; }
     destroy() { this.destroyed = true; this.visible = false; this.emit('closed'); }
   }
-  const overlay = createContextBarOverlay({ electron: { BrowserWindow: Window, nativeTheme, screen: desktop, powerMonitor }, layerFactory, readCost });
+  const overlay = createContextBarOverlay({ electron: { BrowserWindow: Window, nativeTheme, screen: desktop, powerMonitor }, layerFactory, readCost, readWeeklyRemaining });
   t.after(() => overlay.dispose());
   return { overlay, windows, cursor, desktop, nativeTheme, powerMonitor };
 }
+
+test('weekly balance updates on a quiet strip and stays separate from the hover cache hit rate', async t => {
+  let percent = 68;
+  const { overlay, windows, cursor } = fixture(t, undefined, undefined, () => percent);
+  const current = { ...state, analysis: { ...analysis, metrics: { cacheHitRate: 0.812 } } };
+  overlay.show(current);
+  const [strip] = windows;
+  await strip.loaded();
+  assert.equal(strip.data.weeklyRemaining, 68);
+  Object.assign(cursor, { x:strip.bounds.x + 10, y:strip.bounds.y + 10 });
+  t.mock.timers.tick(400);
+  const card = windows[1];
+  await card.loaded();
+  assert.equal(card.data.cacheHitRate, 0.812);
+  assert.equal(card.data.weeklyRemaining, undefined);
+  for (const value of [0, 100, 74.5, null, NaN, -1, 102]) {
+    percent = value;
+    t.mock.timers.tick(1100);
+    assert.equal(strip.data.weeklyRemaining, value >= 0 && value <= 100 ? value : null);
+    assert.equal(card.data.cacheHitRate, 0.812);
+    assert.equal(windows[0], strip);
+  }
+  percent = 12;
+  overlay.configure({ showCache: false });
+  t.mock.timers.tick(1100);
+  assert.equal(strip.data.weeklyRemaining, null);
+  assert.equal(card.data.cacheHitRate, 0.812);
+});
 
 test('only the hovered detail receives the formatted cost and refreshes when collection catches up', async t => {
   let cost = '$18.11', reads = 0;

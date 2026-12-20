@@ -334,7 +334,7 @@ const { DEFAULT_WIDGET_KIND, requestMacWidgetReload, resetMacWidgetReloadThrottl
 const { WIDGET_DEMAND_MARKER, WIDGET_DEMAND_PROVISIONAL_MARKER, createMacWidgetDemandState } = require('./macWidget/demand');
 const linuxAutostart = require('./linuxAutostart');
 const { canPositionWindow, suppressLinuxSystemContextMenu } = require('./linuxDisplayServer');
-const { codexAccountIdForProvider, localLiveCodexProvider } = require('./renderer/accountIdentity');
+const { codexAccountIdForProvider, localLiveCodexProvider, isCodexLiveAccount } = require('./renderer/accountIdentity');
 const {
   buildTrayIcon,
   createTray,
@@ -5452,11 +5452,36 @@ function syncContextBar() {
   });
 }
 
+// The quota belongs to the live local account, even when a different
+// transcript is pinned. Never forward account details or trigger a refresh.
+function readContextBarWeeklyRemaining() {
+  if (!settings?.deviceId || settings.limitsEnabled === false || codexPresentationPendingAccountId ||
+      !parseLimitProviders(settings.limitProviders).includes('codex') || !latestStatsMatchCurrentSource()) return null;
+  const device = latestStats.devices?.find(d => d.deviceId === settings.deviceId);
+  const limits = device?.limits;
+  if (!Array.isArray(limits?.providers)) return null;
+  const active = limits.providers.filter(isCodexLiveAccount);
+  if (active.length !== 1) return null;
+  const provider = active[0];
+  const now = Date.now();
+  if ((contextBarLiveKey && provider.accountKey !== contextBarLiveKey) ||
+      provider.stale || isProviderStale(provider, limits, device, latestStats.staleAfterMs, now) ||
+      !Array.isArray(provider.windows)) return null;
+  const weekly = provider.windows.filter(w => w?.kind === 'weekly' && !w.additional &&
+    w.metric !== 'credits' && (!w.limitId || w.limitId === 'codex'));
+  if (weekly.length !== 1) return null;
+  const { resetsAt, remainingPercent, usedPercent } = weekly[0];
+  if (resetsAt && !(Date.parse(resetsAt) > now)) return null;
+  const value = remainingPercent ?? (Number.isFinite(usedPercent) ? 100 - usedPercent : null);
+  return Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+}
+
 function installContextBar() {
   const electron = require('electron');
   const { estimateSessionCost } = require('./contextBar/sessionCost');
   const overlay = require('./contextBar/overlay').createContextBarOverlay({
-    electron, logger: console.warn, readCost: () => controller.getSessionCost()
+    electron, logger: console.warn, readCost: () => controller.getSessionCost(),
+    readWeeklyRemaining: readContextBarWeeklyRemaining
   });
   const controller = require('./contextBar/controller').createContextBarController({
     estimateCost: (id, proof) => contextBarCostAfter ? null : estimateSessionCost(
