@@ -130,10 +130,10 @@ async function exerciseController(root, electron) {
 
 // Run the real worker with a synthetic junction and record opens before
 // either the resolver or analyzer can see the synthetic transcripts.
-function probe(t, root, destination = root) {
-  const counts = new Int32Array(new SharedArrayBuffer(12));
+function probe(t, root, destination = root, appendBeforeConfirm = false) {
+  const counts = new Int32Array(new SharedArrayBuffer(16));
   const worker = new Worker(__filename, { workerData: {
-    env: { CODEX_HOME: root, TOKSCALE_EXTRA_DIRS: '' }, destination, counts
+    env: { CODEX_HOME: root, TOKSCALE_EXTRA_DIRS: '' }, destination, counts, appendBeforeConfirm
   } });
   t.after(() => worker.terminate());
   async function sample(request) {
@@ -161,6 +161,26 @@ if (!isMainThread) {
     if (file === path.join(destination, 'sessions', id + '.jsonl')) Atomics.add(counts, 1, 1);
     return open(file, ...args);
   };
+  const { ContextHistory } = require('../../src/electron/contextBar/history');
+  const apply = ContextHistory.prototype.apply;
+  ContextHistory.prototype.apply = function (...args) {
+    Atomics.add(counts, 3, 1);
+    return apply.apply(this, args);
+  };
+  if (workerData.appendBeforeConfirm) {
+    const now = performance.now.bind(performance);
+    let elapsed = 0;
+    performance.now = () => now() + elapsed;
+    const result = ContextHistory.prototype.result;
+    ContextHistory.prototype.result = function (...args) {
+      const value = result.apply(this, args);
+      if (!elapsed) {
+        elapsed = 600;
+        fs.appendFileSync(path.join(destination, 'sessions', id + '.jsonl'), question);
+      }
+      return value;
+    };
+  }
   require('../../src/electron/contextBar/analysisWorker');
 } else if (process.versions.electron) {
   const electron = require('electron');
@@ -183,9 +203,198 @@ if (!isMainThread) {
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     return root;
   }
+  function switching(t, n = 2) {
+    const root = workspace(t);
+    const dir = path.join(root, 'sessions');
+    fs.mkdirSync(dir);
+    const index = path.join(root, 'session_index.jsonl');
+    const key = i => id.slice(0, -1) + i;
+    const file = i => path.join(dir, key(i) + '.jsonl');
+    const title = i => 'Synthetic ' + i;
+    const header = i => meta.replace(id, key(i));
+    const indexLine = (i, name = title(i)) => JSON.stringify({id:key(i),thread_name:name})+'\n';
+    for (let i=1;i<=n;i++) {
+      fs.appendFileSync(index, indexLine(i));
+      fs.writeFileSync(file(i), header(i) + question.repeat(i));
+    }
+    const {sample, worker, counts} = probe(t,root);
+    let sourceFingerprint;
+    async function select(i, expected = 'result') {
+      worker.postMessage({type:'clear'});
+      const request = {type:'sample',binding:{titleHash:digest(title(i)),headerVerified:true},confirm:true,sourceFingerprint};
+      const before = counts[3];
+      const reply = await sample(request);
+      sourceFingerprint = request.sourceFingerprint;
+      assert.equal(reply.type, expected);
+      if (expected === 'result') assert.equal(reply.confirmedId, key(i));
+      else assert.equal(reply.analysis, undefined);
+      return {rows:counts[3]-before,analysis:reply.analysis,reason:reply.reason};
+    }
+    return {select, file, header, index, indexLine, counts, worker, sample};
+  }
+  test('A/B/A rechecks the index and replays only appended rows after a verified return', async t => {
+    const {select,file,counts} = switching(t);
+    const first = await select(1);
+    check(first.analysis,2);
+    check((await select(2)).analysis,4);
+    const back = await select(1);
+    assert.deepEqual(back.analysis,first.analysis);
+    assert.equal(counts[0],3);
+    assert.equal(back.rows,0);
+    await select(2);
+    fs.appendFileSync(file(1),question);
+    const changed = await select(1);
+    check(changed.analysis,4);
+    assert.equal(changed.rows,1);
+  });
+  test('return rejects a rewritten middle even if the same header and 4 KiB tail survive regrowth', async t => {
+    const {select,file,header} = switching(t);
+    fs.writeFileSync(file(1),header(1)+question.repeat(60));
+    await select(1); await select(2);
+    fs.writeFileSync(file(1),header(1)+question.replace('Hello world','Hi')+question.repeat(60));
+    const changed = await select(1);
+    check(changed.analysis,121);
+    assert.equal(changed.rows,61);
+  });
+  test('a conflicting title invalidates parked reads even after the title is unique again', async t => {
+    const {select,index,indexLine} = switching(t);
+    await select(1); await select(2);
+    fs.appendFileSync(index,indexLine(2,'Synthetic 1'));
+    assert.equal((await select(1,'missing')).reason,'ambiguous');
+    fs.appendFileSync(index,indexLine(2));
+    assert.equal((await select(1)).rows,1);
+  });
+  test('inactive sessions evict oldest progress and promote a verified return', async t => {
+    const {select} = switching(t,6);
+    for (const i of [1,2,3,4]) await select(i);
+    assert.equal((await select(1)).rows,0);
+    await select(5); await select(6);
+    assert.equal((await select(1)).rows,0);
+    assert.equal((await select(2)).rows,2);
+  });
+  test('resumed metrics, activity, receipts and rollbacks match a fresh replay', async t => {
+    const {select,file} = switching(t);
+    const done = row('event_msg',{type:'task_complete',turn_id:'turn',duration_ms:300});
+    const receipt = row('token_usage_record',{request_id:'r',usage:{input_tokens:10,output_tokens:2}});
+    const tokens = row('event_msg',{type:'token_count',info:{last_token_usage:{input_tokens:10,output_tokens:2,total_tokens:12},model_context_window:100}});
+    fs.appendFileSync(file(1),done+question+receipt+tokens);
+    await select(1); await select(2);
+    fs.appendFileSync(file(1),done+row('event_msg',{type:'thread_rolled_back',num_turns:1})+question+tokens);
+    const back = await select(1);
+    const cold = probe(t,path.dirname(path.dirname(file(1))));
+    const fresh = await cold.sample({type:'sample',binding:{titleHash:digest('Synthetic 1'),headerVerified:true}});
+    assert.deepEqual(back.analysis,fresh.analysis);
+    assert.equal(back.analysis.activity.workMs,300);
+    assert.equal(back.rows,4);
+  });
+  test('uncommitted last rows are never used as checkpoints', async t => {
+    const {select,file} = switching(t);
+    fs.appendFileSync(file(1),question.trimEnd());
+    check((await select(1)).analysis,4);
+    await select(2);
+    fs.appendFileSync(file(1),'\n'+question);
+    const resumed = await select(1);
+    check(resumed.analysis,6);
+    assert.equal(resumed.rows,3);
+  });
+  test('replacing or truncating an inactive transcript rebuilds its history', async t => {
+    const {select,file,header} = switching(t);
+    await select(2); await select(1);
+    fs.writeFileSync(file(2),header(2)+question);
+    check((await select(2)).analysis,2);
+    await select(1);
+    fs.renameSync(file(2),file(2)+'.old');
+    fs.writeFileSync(file(2),header(2)+question.repeat(2));
+    const replaced = await select(2);
+    check(replaced.analysis,4);
+    assert.equal(replaced.rows,2);
+  });
+  test('the same id under a different account header cannot restore a checkpoint', async t => {
+    const {select,file,header} = switching(t);
+    await select(1); await select(2);
+    const next = JSON.parse(header(1));
+    next.payload.creator_account_id = 'new-owner';
+    fs.writeFileSync(file(1),JSON.stringify(next)+'\n'+question.repeat(3));
+    const changed = await select(1);
+    check(changed.analysis,6);
+    assert.equal(changed.rows,3);
+  });
+  test('a rejected source pin forgets all inactive sessions', async t => {
+    const {select,worker,sample} = switching(t);
+    await select(1); await select(2);
+    worker.postMessage({type:'clear'});
+    assert.equal((await sample({type:'sample',binding,sourceFingerprint:'invalid'})).type,'missing');
+    const back = await select(1);
+    check(back.analysis,2);
+    assert.equal(back.rows,1);
+  });
+  for (const fork of [true,false]) {
+    test('inactive state cannot outlive a replaced '+(fork?'fork parent':'prior page'), async t => {
+      const {select,file} = switching(t);
+      const parentId = fork ? id.slice(0,-1)+'3' : id;
+      const base = {cwd:'C:\\Demo',history_mode:'paginated',thread_source:'user',source:'vscode'};
+      const parent = row('session_meta',{...base,id:parentId,session_id:parentId})+question;
+      fs.unlinkSync(file(1));
+      const prefix = path.join(path.dirname(file(1)),'rollout-2026-11-15T12-00-00-');
+      const parentPath = prefix+parentId+'.jsonl';
+      const leaf = prefix+id+(fork?'':'_'+id.slice(0,-1)+'3')+'.jsonl';
+      fs.writeFileSync(parentPath,parent);
+      fs.writeFileSync(leaf,row('session_meta',{...base,id,session_id:id,
+        ...(fork?{forked_from_id:parentId,forked_from_ordinal_exclusive:2}:{}),
+        history_base:{thread_id:parentId,end_ordinal_exclusive:2,end_byte_offset:Buffer.byteLength(parent)}
+      })+question);
+      check((await select(1)).analysis,4);
+      await select(2);
+      assert.equal((await select(1)).rows,0);
+      await select(2);
+      fs.writeFileSync(parentPath,parent.replace('Hello world','           ')+question);
+      const changed = await select(1);
+      assert.equal(changed.rows,2);
+      check(changed.analysis,3);
+      await select(2);
+      fs.unlinkSync(parentPath);
+      await select(1,'missing');
+    });
+  }
+  test('large activity histories fall back to fresh analysis above the byte budget', async t => {
+    const {select,file,header} = switching(t);
+    const events = Array.from({length:5000},(_,i)=>row('event_msg',{
+      type:'task_complete',turn_id:'x'.repeat(230)+i,duration_ms:1
+    })).join('');
+    fs.writeFileSync(file(1),header(1)+question+events);
+    await select(1); await select(2);
+    const back = await select(1);
+    assert.equal(back.rows,5001);
+    assert.equal(back.analysis.activity.workMs,5000);
+    check(back.analysis,2);
+  });
   test('isolated worker handles append, truncation, disappearance and verified recovery', async t => {
     await exerciseWorker(workspace(t));
   });
+  test('append just before a slow confirmation withholds the old reading and replays only new rows', async t => {
+    const root = workspace(t);
+    fixture(root);
+    const { sample, counts } = probe(t, root, root, true);
+    const request = { type: 'sample', binding, confirm: true };
+    assert.deepEqual(await sample(request), { type:'retry' });
+    const reply = await sample(request);
+    assert.equal(reply.confirmedId, id);
+    check(reply.analysis, 4);
+    assert.equal(counts[3], 2);
+  });
+
+  test('a changed tail after a slow confirmation forces a fresh replay', async t => {
+    const root = workspace(t);
+    const file = fixture(root);
+    const { sample, counts } = probe(t, root, root, true);
+    const request = { type:'sample', binding, confirm:true };
+    assert.equal((await sample(request)).type, 'retry');
+    fs.writeFileSync(file, meta + question.replace('Hello world', 'Hi') + question);
+    const reply = await sample(request);
+    check(reply.analysis, 3);
+    assert.equal(counts[3], 3);
+  });
+
   test('after movement the worker resolves the index again and sends a complete verified reading', async t => {
     const root = workspace(t);
     const file = fixture(root);

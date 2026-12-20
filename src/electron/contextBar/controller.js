@@ -64,9 +64,15 @@ function createContextBarController({ electron, onState, platform = process.plat
   let moving = null;
   let translating = false;
   const missingInterval = 3000;
-  const earlyCheck = 500;
-  let waitingDelay = missingInterval;
+  // Split only the first foreground wait. Unverified selections can be
+  // transient sidebar signals and keep their original single early check.
+  const verifiedWaits = [200, 300, 300, 700, 700, 800];
+  const ordinaryWaits = [500, 2500];
+  const writeRetries = [80, 250];
+  let waitStep = 0;
+  let writeStep = 0;
   let busy = false;
+  let sampled = false;
   let manual = false;
   let followWindow = false;
   let foregroundSelection = '';
@@ -109,6 +115,7 @@ function createContextBarController({ electron, onState, platform = process.plat
     const previous = worker;
     worker = null;
     busy = false;
+    sampled = false;
     if (previous) void previous.terminate().catch(() => {});
   }
 
@@ -166,13 +173,22 @@ function createContextBarController({ electron, onState, platform = process.plat
     } else if (message.type !== 'unchanged') return failure();
     else if (message.costProof !== undefined) costProof = message.costProof;
 
-    // The selected row can appear just before its local index or transcript.
-    // Split the first foreground wait once, then resume normal polling.
+    // Only a new selection opens the index window. Heartbeats and alternating
+    // missing/retry replies must not sustain fast polling indefinitely.
     let delay = frame?.background ? 2000 : 1000;
+    const foregroundAuto = frame && !frame.background && !lock;
     if (message.type === 'missing') {
-      delay = bindingReason === 'waiting' && !lock && !frame?.background ? waitingDelay : missingInterval;
+      delay = missingInterval;
+      if (bindingReason === 'waiting' && foregroundAuto) {
+        const signal = frame?.binding;
+        const waits = signal?.headerVerified || signal?.pageVerified ? verifiedWaits : ordinaryWaits;
+        if (waitStep < waits.length) delay = waits[waitStep++];
+      }
+    } else if (message.type === 'retry' && foregroundAuto && writeStep < writeRetries.length) {
+      delay = writeRetries[writeStep++];
     }
-    waitingDelay = delay === earlyCheck ? missingInterval - earlyCheck : missingInterval;
+    if (message.type !== 'missing' || bindingReason !== 'waiting') waitStep = verifiedWaits.length;
+    if (message.type === 'result' || message.type === 'unchanged') writeStep = 0;
     busy = false;
     retryDelay = 2000;
     clearTimeout(timer);
@@ -180,21 +196,26 @@ function createContextBarController({ electron, onState, platform = process.plat
     publish();
   }
 
+  function ensureWorker() {
+    if (worker) return worker;
+    const active = startWorker(homes);
+    worker = active;
+    const failed = () => { if (worker === active) failure(); };
+    active.on('error', failed);
+    active.on('messageerror', failed);
+    active.once('exit', failed);
+    active.on('message', message => { if (worker === active) receive(message); });
+    return active;
+  }
+
   function poll(revalidate = false) {
     if (!frame || !target || (!lock && !frame.binding)) return;
     try {
-      if (!worker) {
-        const active = startWorker(homes);
-        worker = active;
-        const failed = () => { if (worker === active) failure(); };
-        active.on('error', failed);
-        active.on('messageerror', failed);
-        active.once('exit', failed);
-        active.on('message', message => { if (worker === active) receive(message); });
-      }
+      const active = ensureWorker();
+      sampled = true;
       busy = true;
       timer = setTimeout(failure, 30000);
-      worker.postMessage({ type: 'sample', binding: lock ? null : frame.binding, lock, sourceFingerprint,
+      active.postMessage({ type: 'sample', binding: lock ? null : frame.binding, lock, sourceFingerprint,
         ...(revalidate ? { revalidate: true } : {}),
         ...(estimateCost || (followWindow && !lock) ? { confirm: true } : {}),
         ...(frame.background && !lock ? { expectedId: confirmedId, expectedProof: confirmedProof } : {}) });
@@ -207,7 +228,8 @@ function createContextBarController({ electron, onState, platform = process.plat
   function resetSelection() {
     clearTimeout(timer);
     if (busy) terminate();
-    else if (worker) {
+    else if (worker && sampled) {
+      sampled = false;
       try { worker.postMessage({ type: 'clear' }); } catch (_) { terminate(); }
     }
     target = '';
@@ -265,9 +287,14 @@ function createContextBarController({ electron, onState, platform = process.plat
       resetSelection();
       target = key;
       if (target && (lock || frame?.binding)) {
-        waitingDelay = earlyCheck;
+        waitStep = writeStep = 0;
         status = 'loading';
         const verified = !lock && !frame?.background && (frame?.binding?.headerVerified || frame?.binding?.pageVerified);
+        // Load modules during debounce. Only poll() may pin a source or
+        // supply a selection, after the last foreground frame has settled.
+        if (verified && !worker) {
+          try { ensureWorker(); } catch (_) { return failure(); }
+        }
         timer = setTimeout(poll, verified ? 50 : 150);
       } else {
         status = 'unbound';

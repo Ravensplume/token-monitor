@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { serialize, deserialize } = require('node:v8');
 const { ContextHistory } = require('./history');
 const { countText } = require('./tokenizer');
 const { fingerprint: version } = require('./binding');
@@ -17,13 +18,15 @@ const decoder = new TextDecoder('utf8', { fatal: true });
 
 // No carry buffer survives a refresh. Resume at the last committed newline,
 // even when a partial record ends in the middle of a multi-byte character.
-/** @param {Source} fd @param {number} start @param {number} end @param {number} chunkSize */
-function* records(fd, start, end, chunkSize) {
+/** @param {Source} fd @param {number} start @param {number} end @param {number} chunkSize
+ * @param {import('node:crypto').Hash|null} [digest] */
+function* records(fd, start, end, chunkSize, digest) {
   /** @type {Buffer[]} */
   let parts = [];
   let size = 0;
   for (let pos = start; pos < end; pos += chunkSize) {
     const chunk = read(fd, pos, Math.min(chunkSize, end - pos));
+    digest?.update(chunk);
     for (let offset = 0; offset < chunk.length;) {
       const nl = chunk.indexOf(10, offset);
       const slice = chunk.subarray(offset, nl < 0 ? chunk.length : nl);
@@ -62,7 +65,10 @@ function localStat(file) {
 }
 
 /** @typedef {Pick<import('./binding').Bound,'file'|'nativeSessionId'|'prefixes'|'leafVersion'>} Hit */
-/** @typedef {{file:string, identity:string, version:string, size:number, offset:number, anchor:string, stagedTail:boolean, history:InstanceType<typeof ContextHistory>}} Cache */
+/** @typedef {{file:string, identity:string, version:string, size:number, offset:number, anchor:string, stagedTail:boolean, history:InstanceType<typeof ContextHistory>,proof:string,digest:import('node:crypto').Hash|null}} Cache */
+/** @typedef {{identity:string,version:string,size:number,checksum:string,bytes:Buffer}} Checkpoint */
+const MAX_PARKED = 4;
+const MAX_BYTES = 1024 * 1024;
 
 // A top-level durable compaction unconditionally resets the prompt.
 // A missed hint costs extra tokenization; a nested label must never cut history.
@@ -81,8 +87,9 @@ function lastCompaction(fd, start, end) {
 const skipCount = () => 0;
 
 /** @param {Cache['history']} history @param {Source} fd @param {number} start @param {number} end
- * @param {{range?:import('./binding').Prefix, prefixes?:import('./binding').Prefix[]}} [cold] */
-function replay(history, fd, start, end, cold) {
+ * @param {{range?:import('./binding').Prefix, prefixes?:import('./binding').Prefix[]}} [cold]
+ * @param {Cache['digest']} [digest] */
+function replay(history, fd, start, end, cold, digest) {
   // On cold reads still replay every event for activity, receipts and model
   // changes. Only skip token counts that a later reset will discard.
   const count = history.count;
@@ -94,7 +101,7 @@ function replay(history, fd, start, end, cold) {
   if (prefixes?.length && history.context) history.meterStatus = 'inherited';
   let offset = start;
   let ordinal = range?.first ?? 0;
-  for (const { bytes, next } of records(fd, start, end, REPLAY_CHUNK)) {
+  for (const { bytes, next } of records(fd, start, end, REPLAY_CHUNK, digest)) {
     offset = next;
     if (range && ordinal >= range.limit) throw new Error('Parent exceeds inherited ordinal');
     if (!bytes) {
@@ -140,7 +147,7 @@ function inherit(history, prefix) {
 }
 
 /**
- * Synchronous, single-selection, worker-local only. Pass the trusted B2 hit,
+ * Synchronous, worker-local only. Pass the trusted B2 hit,
  * never a path from IPC. Clear on lost binding or source change; once stopped
  * terminate the worker to unload its vocabulary.
  * @param {{count?:(text:string)=>number}} [options]
@@ -148,10 +155,57 @@ function inherit(history, prefix) {
 function createContextAnalyzer(options = {}) {
   /** @type {Cache|null} */
   let cache = null;
-  function clear() { cache = null; }
+  /** @type {Map<string,Checkpoint>} */
+  const parked = new Map();
+  function clear() {
+    cache = null;
+    parked.clear();
+  }
 
-  /** @param {number} fd @param {Hit} hit @param {string} expected */
-  function refresh(fd, { file, nativeSessionId, prefixes, leafVersion }, expected) {
+  // Keep bounded, private replay state only. No raw transcript buffers,
+  // paths, index lookups or ready-to-display results survive a switch.
+  function park() {
+    const old = cache;
+    cache = null;
+    if (!old?.digest || !old.proof || old.offset !== old.size || old.stagedTail) return;
+    const h = old.history;
+    // Bound transient serialization work too, even for unusual logs.
+    if (h.turns.length > 8192 || h.echoes.size > 8192 || h.activity.turns.size > 8192 ||
+        h.activity.compactionIds.size > 8192 || h.model.length > 1024 || h.lastSnapshot.length > 4096) return;
+    try {
+      const bytes = serialize({ ...h, count: undefined });
+      if (bytes.length > MAX_BYTES) return;
+      parked.delete(old.proof);
+      if (parked.size >= MAX_PARKED) {
+        const oldest = parked.keys().next().value;
+        if (oldest) parked.delete(oldest);
+      }
+      parked.set(old.proof, {identity:old.identity,version:old.version,size:old.size,
+        checksum:old.digest.digest('hex'),bytes:Buffer.from(bytes)});
+    } catch { /* A checkpoint is optional. Rebuild on the next selection. */ }
+  }
+
+  // After time away an in-place rewrite can keep both the header and the
+  // last 4 KiB. Verify the entire old leaf before applying any delta.
+  /** @param {number} fd @param {number} start @param {Checkpoint} saved */
+  function restore(fd, start, saved) {
+    const digest = createHash('sha256');
+    for (let pos = start; pos < saved.size; pos += REPLAY_CHUNK) {
+      digest.update(read(fd, pos, Math.min(REPLAY_CHUNK, saved.size - pos)));
+    }
+    if (digest.copy().digest('hex') !== saved.checksum) return null;
+    // Only deserialize our own in-memory bytes. Restore the class methods
+    // and shared receipt set before replaying new records.
+    const state = deserialize(saved.bytes);
+    const history = new ContextHistory({}, options.count ?? countText);
+    const activity = Object.assign(history.activity, state.activity);
+    const metrics = Object.assign(history.metrics, state.metrics);
+    Object.assign(history, state, { activity, metrics, count:options.count ?? countText });
+    return {history,digest};
+  }
+
+  /** @param {number} fd @param {Hit} hit @param {string} expected @param {string} proof */
+  function refresh(fd, { file, nativeSessionId, prefixes, leafVersion }, expected, proof) {
     if (leafVersion && expected !== leafVersion) throw new Error('Changed continuation');
     const stat = fs.fstatSync(fd, { bigint: true });
     if (version(stat) !== expected) throw new Error('Changed file');
@@ -163,20 +217,33 @@ function createContextAnalyzer(options = {}) {
     const meta = JSON.parse(decoder.decode(header.bytes));
     if (meta?.type !== 'session_meta' || meta.payload?.id !== nativeSessionId) throw new Error('Wrong session');
 
-    const identity = [stat.dev, stat.ino, stat.birthtimeNs, hash(header.bytes), JSON.stringify(prefixes)].join(':');
-    if (!cache || cache.file !== file || cache.identity !== identity || size < cache.size
+    const identity = createHash('sha256').update(JSON.stringify([file,String(stat.dev),String(stat.ino),
+      String(stat.birthtimeNs),hash(header.bytes),prefixes])).digest('hex');
+    if (!cache && proof) {
+      const saved = parked.get(proof);
+      parked.delete(proof);
+      if (saved && source === fd && saved.identity === identity &&
+          (size > saved.size || (size === saved.size && expected === saved.version))) {
+        const prior = restore(fd,header.next,saved);
+        if (prior) cache = { ...prior, file, identity, proof, version:saved.version, size:saved.size,
+          offset:saved.size, anchor:anchor(fd,saved.size), stagedTail:false };
+      }
+    }
+    if (!cache || cache.proof !== proof || cache.file !== file || cache.identity !== identity || size < cache.size
       || ((cache.size === size || cache.stagedTail || source !== fd) && cache.version !== expected) ||
       cache.anchor !== anchor(source, cache.size)) {
       cache = {
         file, identity, version: '', size: 0, offset: header.next, anchor: '', stagedTail:false,
-        history: new ContextHistory(meta.payload, options.count ?? countText)
+        history: new ContextHistory(meta.payload, options.count ?? countText),
+        proof, digest: proof && source === fd ? createHash('sha256') : null
       };
       if (typeof meta.timestamp === 'string') cache.history.updatedAt = Date.parse(meta.timestamp) || 0;
     }
     const { history } = cache;
     if (cache.version !== expected) {
       cache.anchor = anchor(source, size);
-      cache.offset = replay(history, source, cache.offset, size, cache.version ? undefined : { prefixes });
+      cache.offset = replay(history, source, cache.offset, size, cache.version ? undefined : { prefixes }, cache.digest);
+      if (cache.offset !== size) cache.digest = null;
       // A valid final object need not have a trailing newline. If it grows,
       // rebuild instead of applying that provisional record a second time.
       if (cache.offset < size && size - cache.offset <= ROW_LIMIT) {
@@ -204,19 +271,19 @@ function createContextAnalyzer(options = {}) {
     return history.result(Number(stat.mtimeMs));
   }
 
-  /** @param {Hit} hit */
-  function analyze(hit) {
+  /** @param {Hit} hit @param {string} [proof] */
+  function analyze(hit, proof = '') {
     try {
       const expected = version(localStat(hit.file));
       const fd = fs.openSync(hit.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-      try { return refresh(fd, hit, expected); }
+      try { return refresh(fd, hit, expected, proof); }
       finally { fs.closeSync(fd); }
     } catch (_) {
       clear();
       return null;
     }
   }
-  return { analyze, clear };
+  return { analyze, clear, park };
 }
 
 module.exports = { createContextAnalyzer };

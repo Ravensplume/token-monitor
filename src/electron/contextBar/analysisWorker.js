@@ -91,7 +91,10 @@ function sample(selection) {
     current.checked = now;
     return { type: 'unchanged', ...(selection.confirm ? { costProof: resolved.costProof } : {}) };
   }
-  const analysis = analyzer.analyze({ ...hit, leafVersion: resolved.leafVersion });
+  // A parked checkpoint is never evidence of a binding. Only an automatic
+  // selection freshly resolved under this worker's pinned roots may use it.
+  const analysis = analyzer.analyze({ ...hit, leafVersion: resolved.leafVersion },
+    hit.mode === 'auto' ? resolved.proof : undefined);
   // An append during a cold read can leave useful verified progress in B3.
   // Keep that progress, withhold the result, and re-resolve on the next poll.
   current = analysis ? { hit, stat, checked: now } : null;
@@ -104,8 +107,13 @@ function sample(selection) {
   // transcript even if the file handle itself remained stable.
   if (current && performance.now() - now > 500) {
     const confirmed = resolve(selection);
-    if (!confirmed || change(current, confirmed, statFile(confirmed)) !== 'same') {
-      clearAnalysis();
+    const state = confirmed ? change(current, confirmed, statFile(confirmed)) : 'replace';
+    if (state !== 'same') {
+      // Never publish this snapshot. For an append on the same page chain
+      // keep only replay progress. The next sample must resolve again and
+      // the analyzer checks the header, file identity and old end anchor.
+      current = null;
+      if (state !== 'append') analyzer.clear();
       return { type: 'retry' };
     }
   }
@@ -116,7 +124,9 @@ function sample(selection) {
 
 parentPort?.on('message', request => {
   if (request.type === 'clear') {
-    clearAnalysis();
+    if (current && current.hit.mode === 'auto') analyzer.park();
+    else analyzer.clear();
+    current = null;
     // A selection change forgets the title lookup. A miss on the same
     // selection can reuse it until B2 detects an updated index.
     source?.resolve({});

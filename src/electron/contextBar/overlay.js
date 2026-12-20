@@ -406,12 +406,12 @@ function createContextBarOverlay(host) {
     let live = layer.dragPosition(target);
     if (!live) return false;
     if (!dragTimer && (!live.moving || (live.x === state.rect.x && live.y === state.rect.y))) return false;
-    // The target can advance between the DWM read and the stacking check.
-    // Retry once only for a new position, still requiring exact validation.
-    if (!layer.place(win, { ...state.layer, rect:live })) {
+    // During a fast drag the target can advance twice between the DWM read
+    // and layer check. Recheck only a new physical position, never spin.
+    for (let attempt = 0; !layer.place(win, { ...state.layer, rect:live }); attempt++) {
+      if (attempt >= 2) return false;
       const fresh = layer.dragPosition(target);
-      if (!fresh || (fresh.x === live.x && fresh.y === live.y) ||
-          !layer.place(win, { ...state.layer, rect:fresh })) return false;
+      if (!fresh || (fresh.x === live.x && fresh.y === live.y)) return false;
       live = fresh;
     }
     const { moving, ...rect } = live;

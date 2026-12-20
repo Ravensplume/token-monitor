@@ -1252,6 +1252,37 @@ test('a live move racing the first layer check uses the new coordinates without 
   assert.equal(strip.messages, 1);
 });
 
+for (const scenario of ['twice', 'still moving', 'lost foreground', 'no progress']) {
+  test('layer validation races on two consecutive samples: '+scenario, async t => {
+    let x = 0, checks = 0;
+    const { overlay, windows } = fixture(t, () => ({
+      place: (_, target) => {
+        if (!x) return true;
+        ++checks;
+        if (scenario==='no progress') return false;
+        if (checks <= 2 || scenario==='still moving') x+=10;
+        return target.rect.x===x;
+      },
+      beginMove: translateWindow,
+      dragPosition: () => scenario==='lost foreground' && checks===2 ? null : {...rect,x,moving:true}
+    }));
+    overlay.show({ ...state, dpi:96, layer:{windowId:'11:22',background:false} });
+    const [strip] = windows;
+    await strip.loaded();
+    x = 10;
+    overlay.show({visible:false,moving:true});
+    if (scenario === 'twice') {
+      assert.equal(strip.opacity,1);
+      assert.equal(strip.bounds.x,anchor.x+30);
+      assert.equal(strip.messages,1);
+    } else {
+      assert.equal(strip.opacity,0);
+      assert.equal(strip.data,null);
+    }
+    assert.ok(checks <= (scenario === 'no progress' ? 1 : 3));
+  });
+}
+
 test('fast translations with advancing bounds stay inside the physical gap until a DPI change', async t => {
   const { createWindowLayer } = require('../../src/electron/contextBar/windowLayer');
   let x, y, width, height, dpi, scaleChanged = false, advance = false, retries = 0, moving = false;

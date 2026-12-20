@@ -469,6 +469,143 @@ test('a newly indexed foreground selection recovers promptly without continuous 
   assert.equal(worker.messages.length, n + 3);
 });
 
+const verifiedFrame = { ...frame, binding: { titleHash: binding.titleHash, headerVerified: true } };
+const pendingIndex = { type: 'missing', reason: 'waiting' };
+
+test('a verified switch can load worker code early but never starts reading the abandoned selection', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send(verifiedFrame);
+  c.tick(20);
+  assert.equal(c.workers.length, 1);
+  const [worker] = c.workers;
+  assert.deepEqual(worker.messages, []);
+  c.send(hidden);
+  c.tick(80);
+  assert.deepEqual(worker.messages, []);
+  const next = { ...verifiedFrame.binding, titleHash: '9'.repeat(64) };
+  c.send({ ...frame, binding: next });
+  c.tick(49);
+  assert.deepEqual(worker.messages, []);
+  c.tick(1);
+  assert.deepEqual(worker.messages.map(m => m.binding), [next]);
+  worker.reply();
+  c.send(hidden);
+  c.send(verifiedFrame); c.send(hidden);
+  assert.deepEqual(worker.messages.map(m => m.type), ['sample', 'clear']);
+  for (let i = 0; i < 30; i++) { c.send(hidden); c.tick(1000); }
+  assert.ok(worker.terminated);
+});
+
+test('a new source always owns a fresh worker, even during the verified debounce', t => {
+  const c = fixture(t);
+  c.configure({ ...enabled, sourceKey:1 });
+  c.send(verifiedFrame);
+  c.tick(20);
+  assert.equal(c.workers.length, 1);
+  const [first] = c.workers;
+  c.configure({ ...enabled, sourceKey:2 });
+  assert.ok(first.terminated);
+  c.send(verifiedFrame);
+  c.tick(50);
+  first.reply();
+  assert.equal(c.last().analysis, null);
+  assert.equal(c.workers[1].messages[0].sourceFingerprint, '');
+  c.workers[1].reply();
+  assert.equal(c.last().analysis.total, 21);
+});
+
+test('a worker exiting before the first request cancels the pending read and backs off', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send(verifiedFrame);
+  c.tick(20);
+  assert.equal(c.workers.length, 1);
+  c.workers[0].emit('exit', 1);
+  assert.equal(c.last().status, 'error');
+  c.tick(1999);
+  assert.equal(c.workers.length, 1);
+  c.tick(1);
+  assert.equal(c.workers[1].messages.length, 1);
+});
+
+test('a verified foreground title catches an index arriving just after the half-second probe', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send(verifiedFrame); c.tick(50);
+  const [worker] = c.workers;
+  worker.reply(pendingIndex);
+  for (let elapsed = 50; elapsed < 900; elapsed += 10) {
+    const n = worker.messages.length;
+    c.tick(10);
+    if (worker.messages.length > n) worker.reply(elapsed + 10 >= 700 ? result : pendingIndex);
+  }
+  assert.equal(c.last().analysis?.total, 21);
+  assert.ok(worker.messages.length <= 5);
+});
+
+test('a missing verified page stops fast checks even with continuing locator heartbeats', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  const page = { ...frame, binding: { ...binding, pageVerified: true } };
+  c.send(page); c.tick(50);
+  const [worker] = c.workers;
+  worker.reply(pendingIndex);
+  const attempts = [];
+  for (let ms = 10; ms <= 12000; ms += 10) {
+    if (!(ms % 500)) c.send(page);
+    const n = worker.messages.length;
+    c.tick(10);
+    if (n === worker.messages.length) continue;
+    attempts.push(ms);
+    worker.reply(pendingIndex);
+  }
+  assert.ok(attempts.some(ms => ms >= 1500 && ms <= 1900));
+  assert.ok(attempts.length <= 10);
+  assert.deepEqual(attempts.filter(ms => ms > 3000), [6000, 9000, 12000]);
+  assert.equal(c.last().bindingReason, 'waiting');
+});
+
+test('concurrent writes get limited foreground retries then resume normal polling', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send(verifiedFrame); c.tick(50);
+  const [worker] = c.workers;
+  worker.reply();
+  c.tick(1000);
+  const retry = { type: 'retry' };
+  worker.reply(retry);
+  assert.equal(c.last().analysis, null);
+  for (const budget of [120, 300]) {
+    const n = worker.messages.length;
+    c.tick(budget);
+    assert.equal(worker.messages.length, n + 1);
+    worker.reply(retry);
+  }
+  const n = worker.messages.length;
+  c.send(verifiedFrame); c.tick(999);
+  assert.equal(worker.messages.length, n);
+  c.tick(1); worker.reply();
+  assert.equal(c.last().analysis?.total, 21);
+  c.tick(999);
+  assert.equal(worker.messages.length, n + 1);
+});
+
+test('a foreground retry is cancelled on selection loss and cannot shorten a subsequent conflict', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send(verifiedFrame); c.tick(50);
+  const [worker] = c.workers;
+  worker.reply({ type: 'retry' });
+  c.send(hidden);
+  c.send({ ...verifiedFrame, windowId:'22:33' }); c.tick(50);
+  worker.reply({ type:'missing', reason:'ambiguous' });
+  const n = worker.messages.length;
+  c.tick(1500);
+  assert.equal(worker.messages.length, n);
+  assert.equal(c.last().bindingReason, 'ambiguous');
+});
+
 test('a pending early check is cancelled on switch and does not accelerate ambiguous matches', t => {
   const c = fixture(t);
   c.configure(enabled);
