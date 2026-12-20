@@ -185,6 +185,10 @@ async function run() {
     await wait(160);
     assert.equal(BrowserWindow.getAllWindows().length, 1);
     overlay.show({ visible: false });
+    const [parked] = BrowserWindow.getAllWindows();
+    assert.ok(parked && parked.isVisible() && parked.getOpacity() === 0 && !parked.isFocusable());
+    assert.equal(await parked.webContents.executeJavaScript("document.querySelector('main').childElementCount"), 0);
+    overlay.close();
     assert.equal(BrowserWindow.getAllWindows().length, 0);
   }
 
@@ -202,6 +206,25 @@ async function run() {
     assert.equal(BrowserWindow.getAllWindows()[0], strip);
     assert.ok(strip.getBounds().width > initialWidth + 100);
     assert.ok(await strip.webContents.executeJavaScript('document.body.classList.contains("dark") && !!document.querySelector(".track")'));
+    // Verify that neighbouring segments survive a category crossing zero.
+    await strip.webContents.executeJavaScript(`window.originalStrip = document.querySelector('.strip');
+      window.originalTrack = document.querySelector('.track');
+      window.originalAssistant = originalTrack.querySelector('.color-2'); true`);
+    overlay.show({ ...target, status:'estimated', analysis:{ ...sample,
+      counts:{ ...sample.counts, user:0, assistant:7995 },
+      metrics:{ ...sample.metrics, cacheHitRate:0.812 } } });
+    await wait(80);
+    assert.ok(await strip.webContents.executeJavaScript(`
+      originalStrip.isConnected && originalTrack.isConnected && originalAssistant.isConnected &&
+      !originalTrack.querySelector('.color-1') && originalAssistant.style.flexGrow === '7995' &&
+      originalStrip.querySelector('.cache').textContent.includes('81.2%')`));
+    overlay.show({ ...target, status:'estimated', analysis:sample });
+    await wait(80);
+    assert.ok(await strip.webContents.executeJavaScript(`
+      originalAssistant.previousElementSibling.className === 'color-1' &&
+      originalAssistant.style.flexGrow === '3795' && originalTrack.children.length === 7`));
+    await strip.webContents.executeJavaScript(`
+      delete window.originalAssistant; delete window.originalTrack; delete window.originalStrip; true`);
     const colors = () => strip.webContents.executeJavaScript(`(() => {
       const color = selector => getComputedStyle(document.querySelector(selector)).color;
       const value = document.querySelector('.used .usage-value');

@@ -43,6 +43,76 @@ static class LocatorChecks
         Check(Locator.Encode(a, null).Contains("\"binding\":null"), "window only");
     }
 
+    static void SlowDrag()
+    {
+        Func<int, Locator.Frame> at = x => new Locator.Frame {
+            hwnd = (IntPtr)33, pid = 7, dpi = 168, bounds = Box(x, 10, 1600, 900)
+        };
+        Locator.Track(at(0));
+        var step = Locator.Track(at(1));
+        var gui = new Locator.GuiThreadInfo { active = step.hwnd, moveSize = step.hwnd, flags = 2 };
+        Check(System.Runtime.InteropServices.Marshal.SizeOf(gui) == 72, "GUITHREADINFO x64");
+        Check(gui.Moving(step.hwnd) && !gui.Moving((IntPtr)34), "matching active target only");
+        gui.flags = 1;
+        Check(!gui.Moving(step.hwnd), "caret blink");
+        gui.flags = 3;
+        gui.moveSize = (IntPtr)34;
+        Check(!gui.Moving(step.hwnd), "different moving window");
+        gui.moveSize = step.hwnd;
+        gui.active = (IntPtr)34;
+        Check(!gui.Moving(step.hwnd), "lost focus");
+        int elapsed = 0;
+        Func<int, bool> quiet = ms => { elapsed += ms; return false; };
+        // The window stops briefly without leaving the native move loop.
+        // New geometry must wake the observer before any UIA work begins.
+        bool read = Locator.WaitForProbe(step, true, h => h == step.hwnd, ms => {
+            elapsed += ms;
+            return elapsed >= 116;
+        });
+        Check(!read && elapsed >= 116 && elapsed <= 135, "slow reversal is not a release");
+        foreach (int release in new [] { 0, 39, 54, 145, 189 }) {
+            elapsed = 0;
+            read = Locator.WaitForProbe(step, true, h => h == step.hwnd && elapsed < release, quiet);
+            Check(read && elapsed >= Math.Max(40, release) && elapsed <= Math.Max(40, release + 15),
+                "release must not restart the quiet period");
+        }
+        elapsed = 0;
+        Check(Locator.WaitForProbe(step, true, h => true, quiet) && elapsed >= 190 && elapsed <= 300,
+            "a stationary hold still refreshes within the binding lease");
+        Func<IntPtr, bool> unexpected = h => { throw new Exception("not a following translation"); };
+        elapsed = 0;
+        Check(Locator.WaitForProbe(step, false, unexpected, quiet) && elapsed == 40, "plain watch");
+        Check(!Locator.WaitForProbe(step, true, unexpected, ms => true), "new motion or parent exit");
+        step.background = true;
+        Check(Locator.WaitForProbe(step, true, unexpected, quiet), "background");
+        var resized = at(10);
+        resized.bounds.right += 20;
+        Locator.Track(at(8));
+        Check(Locator.WaitForProbe(Locator.Track(resized), true, unexpected, quiet), "resize");
+        var scaled = at(20);
+        scaled.dpi = 192;
+        Check(Locator.WaitForProbe(Locator.Track(scaled), true, unexpected, quiet), "DPI change");
+    }
+
+    static void ReleaseGap()
+    {
+        var target = new Locator.Frame { hwnd = (IntPtr)72, pid = 9, dpi = 168,
+            bounds = Box(20, 30, 1600, 900), moved = true, translated = true };
+        var missing = new UiProbe.Result { binding = new { titleHash = "fixture" } };
+        Check(Locator.Encode(target, missing).Contains("\"anchor\":null"), "withdraw a missing gap immediately");
+        int delay = Locator.NextProbeDelay(target, true, true, missing);
+        Check(delay > 0 && delay <= 40, "first missing gap after translation gets a prompt retry");
+        Check(Locator.NextProbeDelay(target, true, true, null) == delay, "retry an incomplete scan");
+        Check(Locator.NextProbeDelay(target, true, false, missing) == 600, "a blocked composer must not spin");
+        Check(Locator.NextProbeDelay(target, false, true, missing) == 600, "no change to ordinary watch");
+        var valid = new UiProbe.Result { anchor = Box(250, 720, 330, 30) };
+        Check(Locator.NextProbeDelay(target, true, true, valid) == 600, "a known gap needs no retry");
+        target.background = true;
+        Check(Locator.NextProbeDelay(target, true, true, missing) == 1000, "no background retry");
+        target.background = target.translated = false;
+        Check(Locator.NextProbeDelay(target, true, true, missing) == 600, "no retry after resize or activation");
+    }
+
     static void Activation()
     {
         var follower = new Locator.Follower();
@@ -80,6 +150,15 @@ static class LocatorChecks
         Check(stale == null && reads == 1, "replaced activation cannot read labels");
         Check(UiProbe.ReadLabels(() => Locator.StillActive(returned, () => returned), label, label) != null &&
             reads == 3, "fresh activation");
+        var moved = Locator.Track(new Locator.Frame { hwnd = returned.hwnd, pid = returned.pid,
+            bounds = Box(40, 30, 900, 800), dpi = 96 });
+        Check(moved.moved && !Locator.Fresh(moved, returned, 5), "moving invalidates old coordinates");
+        Check(Locator.Track(new Locator.Frame { hwnd = moved.hwnd, pid = moved.pid, dpi = 96,
+            bounds = moved.bounds }) == moved, "stationary poll keeps the sample token");
+        var resized = Locator.Track(new Locator.Frame { hwnd = moved.hwnd, pid = moved.pid, dpi = 144,
+            bounds = moved.bounds });
+        Check(resized.moved && !Locator.Fresh(resized, moved, 1), "new DPI requires a fresh sample");
+        Check(!Locator.Track(other).moved, "another window is not a drag");
     }
 
     static void CollapsedHeader()
@@ -312,13 +391,13 @@ static class LocatorChecks
         public int GetHashCode(object o) { return System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o); }
     }
 
-    static Node Composer()
+    static Node Composer(int offset = 0)
     {
-        return new Node(50026, Box(300, 684, 800, 100),
-            new Node(50004, Box(310, 694, 780, 40)), new Node(50000, Box(308, 748, 28, 28)),
-            new Node(50000, Box(336, 748, 90, 28)), new Node(50006, Box(840, 754, 16, 16)),
-            new Node(50000, Box(860, 748, 130, 28)), new Node(50000, Box(1000, 748, 28, 28)),
-            new Node(50000, Box(1060, 748, 28, 28)));
+        return new Node(50026, Box(offset+300, 684, 800, 100),
+            new Node(50004, Box(offset+310, 694, 780, 40)), new Node(50000, Box(offset+308, 748, 28, 28)),
+            new Node(50000, Box(offset+336, 748, 90, 28)), new Node(50006, Box(offset+840, 754, 16, 16)),
+            new Node(50000, Box(offset+860, 748, 130, 28)), new Node(50000, Box(offset+1000, 748, 28, 28)),
+            new Node(50000, Box(offset+1060, 748, 28, 28)));
     }
 
     static Node SelectedProject(bool projectOff = false, bool titleOff = false,
@@ -417,6 +496,24 @@ static class LocatorChecks
             var mixed = new Node(50026, box, SelectedProject(), ButtonProject());
             var result = ReadTree(Frame(), query, mixed, Composer());
             Check(result.anchor.HasValue && result.binding == null, "conflicting current button and legacy selection");
+        }
+    }
+
+    static void SidebarBeyondLeftEdge()
+    {
+        var visible = Scan(new Node(50026, Box(0,32,260,768), ButtonProject()), Composer());
+        foreach (int x in new [] { -120, -261, -290 }) {
+            var frame = Frame();
+            frame.bounds = Box(x,0,1200,800);
+            bool outside = x <= -260;
+            Func<string, UiProbe.Result> sample = title => ReadTree(frame, new SelectionQuery(),
+                new Node(50026, Box(x,32,260,768), ButtonProject(title, outside)) { offscreen=outside },
+                Composer(x));
+            var moved = sample("Conversation");
+            Check(moved.anchor.HasValue && moved.anchor.Value.left == visible.anchor.Value.left+x &&
+                moved.anchor.Value.right == visible.anchor.Value.right+x, "moving sidebar preserves composer gap");
+            Check(visible.binding.Equals(moved.binding), "negative origin retains a page-verified row");
+            Check(sample("Different page").binding == null, "offscreen rows need the same visible page");
         }
     }
 
@@ -617,6 +714,8 @@ static class LocatorChecks
         if (args.Length != 0) { Locator.Run(args[0] == "--once", delegate { return null; }); return; }
         Windows();
         Activation();
+        SlowDrag();
+        ReleaseGap();
         CollapsedHeader();
         AuxiliaryPanels();
         ScrollAndSelection();
@@ -624,6 +723,7 @@ static class LocatorChecks
         ButtonSelection();
         MixedSelections();
         ScrolledProjectLabel();
+        SidebarBeyondLeftEdge();
         Footer();
         RoundedFooter();
         LegacyComposer();

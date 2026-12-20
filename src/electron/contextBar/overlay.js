@@ -20,6 +20,51 @@ const reasons = ['empty', 'image', 'reasoning', 'metadata', 'unknown', 'compacti
 const OLD_LOG = 30 * 60 * 1000;
 const RATE_TTL = 60000;
 const TOP_CHECK_MS = 500;
+const STRIP_IDLE_MS = 15000;
+const PAINT_TIMEOUT_MS = 1000;
+
+// Snapshot physical work areas once per drag. A strip may span two
+// equal-scale monitors only across their shared, unobstructed edge.
+/** @param {Electron.Screen} screen @param {Electron.Display} origin @param {Electron.Display[]} displays @param {number} dpi */
+function dragAreas(screen, origin, displays, dpi) {
+  /** @param {Electron.Display} display */
+  function area(display) {
+    const { x, y, width, height } = screen.dipToScreenRect(null, display.workArea);
+    return { left:x, top:y, right:x+width, bottom:y+height, hz:display.displayFrequency };
+  }
+  const areas = [area(origin)];
+  if (Math.round(origin.scaleFactor * 96) !== dpi) return areas;
+  for (const display of displays) {
+    if (display.id !== origin.id && display.scaleFactor === origin.scaleFactor) areas.push(area(display));
+  }
+  const regions = areas.slice();
+  for (const a of areas) for (const b of areas) {
+    if (a.right === b.left) {
+      regions.push({ left:a.left, right:b.right, top:Math.max(a.top,b.top),
+        bottom:Math.min(a.bottom,b.bottom), hz:a.hz });
+    } else if (a.bottom === b.top) {
+      regions.push({ top:a.top, bottom:b.bottom, left:Math.max(a.left,b.left),
+        right:Math.min(a.right,b.right), hz:a.hz });
+    }
+  }
+  return regions;
+}
+
+/** @param {Electron.Rectangle} a @param {Electron.Rectangle} b */
+function sameRect(a, b) {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+// Compare against the original translated gap, not the previous sample.
+// A rounding change is harmless only if the new gap still fits the strip.
+/** @param {Electron.Rectangle} old @param {Electron.Rectangle} gap @param {Electron.Rectangle} bar */
+function fitsLanding(old, gap, bar) {
+  if (sameRect(old, gap)) return true;
+  const right = gap.x + gap.width, bottom = gap.y + gap.height;
+  return Math.abs(old.x - gap.x) <= 2 && Math.abs(old.y - gap.y) <= 2 &&
+    Math.abs(old.x + old.width - right) <= 2 && Math.abs(old.y + old.height - bottom) <= 2 &&
+    bar.x >= gap.x && bar.y >= gap.y && bar.x + bar.width <= right && bar.y + bar.height <= bottom;
+}
 
 /** @param {Visible} state */
 function recentRate({ analysis }) {
@@ -90,12 +135,12 @@ function activityData(current, prefs) {
 /** @typedef {SurfaceData & {card:boolean,width:number}} Payload */
 
 /**
- * A window belongs to one visible selection only. A late load can never
- * show a destroyed surface. Only the strip's isolated preload reports
- * its measured width. Hover and placement stay in main.
+ * Only a fully loaded strip can be parked. The isolated preload clears it
+ * and acknowledges a fresh frame before it can be revealed again.
  * @param {Host} host @param {boolean} card @param {()=>void} [onFailure] @param {()=>void} [onResize]
+ * @param {()=>void} [onTimeout]
  */
-function surface({ electron, logger }, card, onFailure, onResize) {
+function surface({ electron, logger }, card, onFailure, onResize, onTimeout) {
   /** @type {Electron.BrowserWindow|null} */
   let win = null;
   /** @type {Payload|null} */
@@ -105,20 +150,55 @@ function surface({ electron, logger }, card, onFailure, onResize) {
   /** @type {Guard|null} */
   let guard = null;
   let retryAt = 0;
+  let masked = false;
+  let waiting = false;
+  let ticket = 0;
+  let sent = '';
+  /** @type {NodeJS.Timeout|undefined} */
+  let deadline;
 
   function close() {
+    clearTimeout(deadline);
+    waiting = false;
+    ticket = 0;
+    sent = '';
     const previous = win;
     win = null;
     ready = false;
     guard = null;
+    masked = false;
     retryAt = 0;
     paintedWidth = 0;
     data = null;
     if (previous && !previous.isDestroyed()) previous.destroy();
   }
 
+  // A native hide/show restarts the long system transition. A failed
+  // placement and a transient loss of geometry must both retract the strip.
+  /** @param {Electron.BrowserWindow} window */
+  function conceal(window) {
+    try {
+      window.setOpacity(0);
+      return window.getOpacity() === 0;
+    } catch { return false; }
+  }
+
+  function park() {
+    if (!ready || !win || card || win.isDestroyed()) return close();
+    if (!data) return;
+    clearTimeout(deadline);
+    if (!conceal(win)) return close();
+    masked = false;
+    waiting = true;
+    sent = '';
+    retryAt = paintedWidth = 0;
+    data = null;
+    win.webContents.send('context-bar:display', null);
+    deadline = setTimeout(close, STRIP_IDLE_MS);
+  }
+
   function check() {
-    if (!win || !ready || !data || Date.now() < retryAt) return false;
+    if (!win || !ready || !data || waiting || Date.now() < retryAt) return false;
     if (!guard) return win.isVisible();
     const hidden = !win.isVisible();
     if (hidden) {
@@ -126,28 +206,57 @@ function surface({ electron, logger }, card, onFailure, onResize) {
       win.showInactive();
     }
     if (!guard(win)) {
-      win.hide();
+      masked = !card && conceal(win);
+      if (!masked) win.hide();
       retryAt = Date.now() + 500;
       return false;
     }
-    if (hidden) win.setOpacity(1);
+    if (hidden || masked) win.setOpacity(1);
+    masked = false;
+    retryAt = 0;
     return true;
   }
 
   function paint() {
     if (!win || !ready || !data) return;
-    win.webContents.send('context-bar:display', data);
+    // Position changes still require layer validation, but no DOM rebuild.
+    // Only the detail card renders the timestamp. A recheck can refresh
+    // that timestamp without changing a single visible strip metric.
+    const key = JSON.stringify(card ? data : { ...data, updatedAt:null });
+    if (key !== sent) {
+      sent = key;
+      if (waiting) {
+        // A hidden renderer may throttle animation frames. Keep opacity at
+        // zero until the reply for this exact display arrives.
+        if (!win.isVisible()) win.showInactive();
+        win.webContents.send('context-bar:display', data, ++ticket);
+      } else win.webContents.send('context-bar:display', data);
+    }
+    if (waiting) return;
     if (guard) check();
     else if (!win.isVisible()) win.showInactive();
   }
 
   /** @param {Electron.Rectangle} bounds @param {SurfaceData} next @param {Guard|null} verify */
-  function show(bounds, next, verify) {
+  function show(bounds, next, verify, alreadyPlaced = false) {
     if (win && Boolean(verify) !== Boolean(guard)) close();
     guard = verify;
-    data = { ...next, card, width: bounds.width };
+    if (waiting && !data) {
+      clearTimeout(deadline);
+      deadline = setTimeout(() => {
+        close();
+        onTimeout?.();
+      }, PAINT_TIMEOUT_MS);
+    }
+    // The renderer's width is a maximum. The native viewport can be
+    // temporarily narrower at the edge and already fits the content.
+    data = { ...next, card, width:alreadyPlaced && data ? data.width : bounds.width };
     if (win) {
-      win.setBounds(bounds);
+      // A failed layer check applies to the old position. A moved strip
+      // still has to pass the guard before becoming visible.
+      const previous = retryAt || !alreadyPlaced ? win.getBounds() : null;
+      if (previous && (previous.x !== bounds.x || previous.y !== bounds.y)) retryAt = 0;
+      if (!alreadyPlaced && previous && !sameRect(previous, bounds)) win.setBounds(bounds);
       paint();
       return;
     }
@@ -158,16 +267,28 @@ function surface({ electron, logger }, card, onFailure, onResize) {
       minimizable: false, maximizable: false, fullscreenable: false,
       webPreferences: {
         preload: path.join(__dirname, 'overlayPreload.js'), zoomMode: 'isolated',
+        // A moving target may cover the strip until its next frame is
+        // acknowledged. That frame must run before we can restore stacking.
+        ...(!card && guard ? { backgroundThrottling: false } : {}),
         sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: false
       }
     });
     win = current;
-    if (!card) current.webContents.ipc.on('context-bar:width', (event, value) => {
-      if (win !== current || event.senderFrame !== current.webContents.mainFrame || !data ||
-        !Number.isInteger(value) || value < 1 || value > data.width || value === paintedWidth) return;
-      paintedWidth = value;
-      onResize?.();
-    });
+    if (!card) {
+      current.webContents.ipc.on('context-bar:painted', (event, id) => {
+        if (win !== current || event.senderFrame !== current.webContents.mainFrame ||
+            !waiting || !data || id !== ticket) return;
+        clearTimeout(deadline);
+        waiting = false;
+        if (!guard || check()) current.setOpacity(1);
+      });
+      current.webContents.ipc.on('context-bar:width', (event, value, id = 0) => {
+        if (win !== current || event.senderFrame !== current.webContents.mainFrame || !data || id !== ticket ||
+          !Number.isInteger(value) || value < 1 || value > data.width || value === paintedWidth) return;
+        paintedWidth = value;
+        onResize?.();
+      });
+    }
     current.setIgnoreMouseEvents(true);
     // Windows may inflate even a frameless constructor's initial bounds.
     current.setBounds(bounds);
@@ -190,7 +311,7 @@ function surface({ electron, logger }, card, onFailure, onResize) {
   }
 
   return {
-    show, close, check, window: () => win, width: () => paintedWidth,
+    show, close, park, check, window: () => win, width: () => paintedWidth,
     /** @param {string|null} cost */
     refreshCost(cost) {
       if (!data?.card || data.sessionCost === cost) return;
@@ -215,7 +336,7 @@ function createContextBarOverlay(host) {
   }
   const strip = surface(host, false, close, () => {
     if (hoverTicks) refresh();
-  });
+  }, refresh);
   const card = surface(host, true);
   /** @type {Options} */
   let options = {};
@@ -233,6 +354,181 @@ function createContextBarOverlay(host) {
   let lastWidth = 0;
   let lastGeometry = '';
   let lastTopCheck = 0;
+  /** @type {NodeJS.Timeout|undefined} */
+  let dragTimer;
+  let releasedAt = 0;
+  let edgeMasked = false;
+  /** @type {((dx:number,dy:number,moving:boolean)=>boolean)|null} */
+  let moveStrip = null;
+  // Retain the physical landing point through ordinary data updates. A
+  // round trip through integer DIPs can resize a transparent window.
+  /** @type {{pixels:Electron.Rectangle,rect:Electron.Rectangle,anchor:Electron.Rectangle,clippedLeft:boolean,inset:number}|null} */
+  let landing = null;
+  let watchedId = '';
+  let watchGeneration = 0;
+  /** @type {(()=>void)|null} */
+  let unsubscribe = null;
+
+  /** @param {string} id */
+  function watchMovement(id) {
+    if (watchedId === id) return;
+    watchedId = id;
+    const generation = ++watchGeneration;
+    try { unsubscribe?.(); } catch { /* already detached */ }
+    unsubscribe = null;
+    if (!id || !layer?.watchLocation) return;
+    try {
+      unsubscribe = layer.watchLocation(id, ended => {
+        if (watchGeneration === generation && !followDrag(ended ? 'end' : undefined) && dragTimer) detach(true);
+      });
+    } catch { /* Foreground hints and the timer remain available. */ }
+  }
+
+  function stopDrag() {
+    // Any path other than a validated return must clear the hidden strip.
+    if (edgeMasked) strip.park();
+    edgeMasked = false;
+    clearInterval(dragTimer);
+    dragTimer = undefined;
+    releasedAt = 0;
+    moveStrip = null;
+  }
+
+  // Translate from the last confirmed physical anchor, never from a rounded
+  // DIP position. No display data or hover card is created during a drag.
+  /** @param {Visible|'end'} [release] */
+  function followDrag(release) {
+    const win = strip.window();
+    if (!state?.layer || state.layer.background || !state.anchor || state.mode !== 'auto' ||
+        !state.analysis || options.manual || !layout || !win || win.isDestroyed() ||
+        !win.isVisible() || win.getOpacity() !== (edgeMasked ? 0 : 1) || !layer?.dragPosition) return false;
+    const target = { ...state.layer, rect:state.rect, dpi:state.dpi };
+    let live = layer.dragPosition(target);
+    if (!live) return false;
+    if (!dragTimer && (!live.moving || (live.x === state.rect.x && live.y === state.rect.y))) return false;
+    // The target can advance between the DWM read and the stacking check.
+    // Retry once only for a new position, still requiring exact validation.
+    if (!layer.place(win, { ...state.layer, rect:live })) {
+      const fresh = layer.dragPosition(target);
+      if (!fresh || (fresh.x === live.x && fresh.y === live.y) ||
+          !layer.place(win, { ...state.layer, rect:fresh })) return false;
+      live = fresh;
+    }
+    const { moving, ...rect } = live;
+    // An analysis requested at the last stop may finish after the same
+    // foreground window has moved on. Only trust the validated live rect.
+    let advanced = false;
+    if (release && release !== 'end' && !sameRect(rect, release.rect)) {
+      // A new point can supersede the position, but not evidence that
+      // controls have occupied the original gap. Compare at one origin.
+      if (!landing || !release.anchor) return 'unsafe';
+      const gap = { ...release.anchor,
+        x:release.anchor.x + landing.rect.x - release.rect.x,
+        y:release.anchor.y + landing.rect.y - release.rect.y };
+      if (!fitsLanding(landing.anchor, gap, landing.pixels)) return 'unsafe';
+      advanced = true;
+    }
+    const dx = rect.x - state.rect.x, dy = rect.y - state.rect.y;
+    // Bridge mouse-up to a fresh locator sample for the same selection.
+    if (!moving) {
+      const now = Date.now();
+      releasedAt ||= now;
+      if (now < releasedAt || now - releasedAt > 160) return false;
+    } else releasedAt = 0;
+    if (!moveStrip) {
+      const translate = layer.beginMove(win, state.dpi, landing);
+      if (!translate) return false;
+      // The layout was already fitted to the verified gap. Keep that fit
+      // until release or until the bar no longer fits the usable desktop.
+      // Windows can pad the native window below the painted strip. Preserve
+      // the native height for moves but validate only the visible strip.
+      const fitted = landing?.pixels ?? screen.dipToScreenRect(null, layout.bar);
+      const bar = translate.bounds ? { ...translate.bounds, height:fitted.height } : fitted;
+      const origin = state.rect;
+      const gap = landing?.anchor ?? state.anchor;
+      const display = screen.getDisplayMatching(layout.bar);
+      const displays = screen.getAllDisplays?.() ?? [];
+      const areas = dragAreas(screen, display, displays, state.dpi);
+      const leftEdge = displays.length === 1 && display.bounds.x === display.workArea.x &&
+        Math.round(display.scaleFactor * 96) === state.dpi;
+      const clippedLeft = landing?.clippedLeft ?? (gap.x < areas[0].left);
+      const minimum = Math.ceil(80 * state.dpi / 96);
+      const slack = Math.ceil(4 * state.dpi / 96);
+      let hz = areas[0].hz;
+      // DWM timing is desktop-wide. With one matching display, take the
+      // first live sample in a short lead window before each refresh.
+      // On multiple monitors keep the per-display rate fallback.
+      const clock = displays.length === 1 ? layer.refreshClock?.(hz) : null;
+      const start = clock ? clock.blank - Math.min(2, clock.period / 4) : performance.now();
+      let lastSlot = -Infinity;
+      moveStrip = (x,y,dragging) => {
+        const left = bar.x + x, top = bar.y + y;
+        let inset = 0;
+        let work = areas.find(a => left >= a.left && top >= a.top &&
+          left + bar.width <= a.right && top + bar.height <= a.bottom);
+        if (!work) {
+          const home = areas[0];
+          if (!leftEdge || left >= home.left || left + bar.width > home.right ||
+              top < home.top || top + bar.height > home.bottom) return false;
+          const overflow = home.left - left;
+          if (bar.width - overflow < minimum) {
+            if (!dragging) return false;
+            if (!edgeMasked) {
+              try { win.setOpacity(0); } catch { return false; }
+              if (win.getOpacity() !== 0) return false;
+              edgeMasked = true;
+              lastSlot = -Infinity;
+            }
+            return true;
+          }
+          // Trim only the physical pixels beyond the screen. The same
+          // display cadence below limits both position and width updates.
+          inset = overflow;
+          work = home;
+        }
+        // Ignore tiny reversals, then expand pixel for pixel. Keeping this
+        // rule on mouse-up avoids a final snap or a trailing animation.
+        const previousInset = landing?.inset ?? 0;
+        if (inset < previousInset) {
+          inset = Math.min(previousInset, Math.max(0, work.left + slack - left));
+        }
+        if (hz !== work.hz) {
+          hz = work.hz;
+          lastSlot = -Infinity;
+        }
+        // Limit writes, never validation. The hook and fallback poll both
+        // sample live coordinates. No queued point can replay after release.
+        if (!dragging) lastSlot = -Infinity;
+        if (!edgeMasked && landing?.rect.x === origin.x+x && landing.rect.y === origin.y+y &&
+            landing.inset === inset) return true;
+        if (dragging && hz > 0) {
+          const slot = Math.floor((performance.now() - start) / (clock?.period ?? 1000 / hz));
+          if (slot === lastSlot) return true;
+          lastSlot = slot;
+        }
+        if (!translate(x,y,inset)) return false;
+        if (edgeMasked) {
+          try { win.setOpacity(1); } catch { return false; }
+          edgeMasked = false;
+        }
+        landing = {
+          clippedLeft, inset,
+          pixels: { ...bar, x:left+inset, y:top, width:bar.width-inset },
+          rect: { ...origin, x:origin.x+x, y:origin.y+y },
+          anchor: { ...gap, x:gap.x+x, y:gap.y+y }
+        };
+        return true;
+      };
+    }
+    if (!moveStrip(dx, dy, moving && (!release || advanced))) return false;
+    if (!dragTimer) {
+      leave();
+      dragTimer = setInterval(() => {
+        if (!followDrag()) detach(true);
+      }, 8);
+    }
+    return advanced ? 'advanced' : true;
+  }
 
   function leave() {
     hoverTicks = 0;
@@ -254,7 +550,10 @@ function createContextBarOverlay(host) {
     }
   }
 
-  function hide() {
+  function hide(temporary = false) {
+    landing = null;
+    watchMovement('');
+    stopDrag();
     if (timer) {
       clearInterval(timer);
       timer = undefined;
@@ -265,7 +564,8 @@ function createContextBarOverlay(host) {
     lastTopCheck = 0;
     layout = null;
     leave();
-    strip.close();
+    if (temporary) strip.park();
+    else strip.close();
   }
 
   function oldLog() {
@@ -291,7 +591,7 @@ function createContextBarOverlay(host) {
 
   /** @param {import('./foreground').Frame} frame */
   function backgroundVisible(frame) {
-    const next = placeBar(screen, { ...frame, mode: 'auto' }, options);
+    const next = placeBar(screen, { ...frame, layer:frame, mode: 'auto' }, options);
     if (!next) return false;
     const key = JSON.stringify([frame.windowId, frame.dpi, next.bar.width, options]);
     if (key !== lastGeometry) lastWidth = 0;
@@ -329,7 +629,9 @@ function createContextBarOverlay(host) {
     rateVisible = data.tokPerSec != null;
     const follow = state.layer && getLayer();
     if (!follow && state.layer?.background) return hide();
-    strip.show(bar, data, follow ? alignStrip : null);
+    strip.show(bar, data, follow ? alignStrip : null, !!landing);
+    watchMovement(follow && state.layer && !state.layer.background && state.mode === 'auto' &&
+      !options.manual && state.anchor && state.analysis ? state.layer.windowId : '');
     if (hoverTicks === 3) {
       const bounds = placeCard(paintedBar(bar), visible, data.meterOnly ? 200 : data.counts || data.segments ? 376 : 154);
       if (bounds) {
@@ -352,7 +654,7 @@ function createContextBarOverlay(host) {
   }
 
   function tick() {
-    if (!layout) return;
+    if (!layout || dragTimer || followDrag()) return;
     if (!strip.check()) { if (hoverTicks) leave(); return; }
     if (!overStrip(layout.bar) || (state?.layer && layer &&
       !clear({ ...state.layer, rect: state.rect }, paintedBar(layout.bar), true))) {
@@ -369,8 +671,18 @@ function createContextBarOverlay(host) {
 
   function refresh() {
     if (!state) return;
+    if (dragTimer) return detach(true);
     const next = placeBar(screen, state, options);
     if (!next) return hide();
+    // A strip fitted at the left desktop edge may have lost part of its
+    // width. Reclaim it only after a new measurement, never per move.
+    if (landing?.clippedLeft && !landing.inset && layout && next.bar.width > layout.bar.width) landing = null;
+    if (landing && layout) {
+      // Keep the existing CSS width. Hit testing and the detail card need
+      // only the updated location in logical desktop coordinates.
+      const { x, y, width } = screen.screenToDipRect(null, landing.pixels);
+      next.bar = { ...layout.bar, x, y, width };
+    }
     if (hoverTicks && !overStrip(next.bar)) leave();
     layout = next;
     old = oldLog();
@@ -383,29 +695,56 @@ function createContextBarOverlay(host) {
     }
   }
 
-  function close() {
-    screen.removeListener('display-metrics-changed', refresh);
-    screen.removeListener('display-added', refresh);
-    screen.removeListener('display-removed', refresh);
+  function displayChanged() {
+    landing = null;
+    refresh();
+  }
+
+  function detach(temporary = false) {
+    screen.removeListener('display-metrics-changed', displayChanged);
+    screen.removeListener('display-added', displayChanged);
+    screen.removeListener('display-removed', displayChanged);
     state = null;
-    hide();
+    hide(temporary);
+  }
+
+  function close() {
+    detach();
   }
 
   /** @param {State} next */
   function show(next) {
     if (disposed) return;
-    if (!next.visible) return close();
+    if (!next.visible && next.moving && (dragTimer || followDrag())) return;
+    if (!next.visible) return detach(true);
+    if (dragTimer && next.status === 'loading' && !next.layer?.background &&
+        state?.layer?.windowId === next.layer?.windowId) return;
+    // Reconcile a final point even if its hook hasn't arrived yet. If the
+    // live target has already advanced, never setBounds to an obsolete stop.
+    // Keep the original release deadline and all invalidation paths.
+    if (dragTimer && landing && next.analysis && next.anchor && next.mode === 'auto' &&
+        next.layer && !next.layer.background && next.layer.windowId === state?.layer?.windowId &&
+        next.dpi === state.dpi && next.rect.width === state.rect.width && next.rect.height === state.rect.height &&
+        (!state.analysis?.counts || next.analysis.counts)) {
+      const result = followDrag(next);
+      if (result === 'unsafe') return detach(true);
+      if (result === 'advanced') return;
+    }
+    stopDrag();
     // A DPI change can temporarily leave no usable space. Keep observing the
     // foreground target even when its windows and hover timer are suspended.
     if (!state) {
-      screen.on('display-metrics-changed', refresh);
-      screen.on('display-added', refresh);
-      screen.on('display-removed', refresh);
+      screen.on('display-metrics-changed', displayChanged);
+      screen.on('display-added', displayChanged);
+      screen.on('display-removed', displayChanged);
     }
     // The controller publishes a hidden state before a change of selection.
     // Also retract old numbers immediately on invalidation within a selection.
-    if (state?.layer?.windowId !== next.layer?.windowId ||
+    if ((state && state.layer?.windowId !== next.layer?.windowId) ||
       (state?.analysis && !next.analysis) || (state?.analysis?.counts && !next.analysis?.counts)) hide();
+    if (landing && (!next.analysis || next.mode !== 'auto' || next.layer?.background ||
+        next.dpi !== state?.dpi || !sameRect(landing.rect, next.rect) ||
+        !next.anchor || !fitsLanding(landing.anchor, next.anchor, landing.pixels))) landing = null;
     state = next;
     refresh();
   }
@@ -413,6 +752,7 @@ function createContextBarOverlay(host) {
   /** @param {Options} next */
   function configure(next) {
     if (disposed) return;
+    if (next.manual) landing = null;
     options = { ...next };
     refresh();
   }

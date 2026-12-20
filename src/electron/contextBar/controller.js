@@ -11,7 +11,7 @@ const { followForeground } = require('./foreground');
 /** @typedef {{enabled:boolean,sourceKey?:string|number,customScanPaths?:{codex?:string[]},manual?:boolean,followWindow?:boolean}} Config */
 /** @typedef {Analysis['status']|'loading'|'unbound'|'lock-missing'|'error'} Status */
 /**
- * @typedef {{visible:false}|{
+ * @typedef {{visible:false,moving?:true}|{
  *   visible:true,dpi:number,rect:Frame['rect'],anchor:Frame['anchor'],layer?:{windowId:string,background:boolean},
  *   mode:'auto'|'locked',lockSuffix:string|null,status:Status,analysis:Analysis|null,bindingReason?:import('./binding').BindingReason
  * }} State
@@ -60,6 +60,12 @@ function createContextBarController({ electron, onState, platform = process.plat
   let bindingReason;
   let lastState = '';
   let target = '';
+  /** @type {Frame|null} */
+  let moving = null;
+  let translating = false;
+  const missingInterval = 3000;
+  const earlyCheck = 500;
+  let waitingDelay = missingInterval;
   let busy = false;
   let manual = false;
   let followWindow = false;
@@ -91,7 +97,7 @@ function createContextBarController({ electron, onState, platform = process.plat
       ...(followWindow ? { layer: { windowId: frame.windowId, background: frame.background } } : {}),
       mode: lock ? 'locked' : 'auto', lockSuffix: getLockSuffix(), status, analysis,
       ...(!analysis && bindingReason ? { bindingReason } : {})
-    } : { visible: false };
+    } : moving && translating ? { visible: false, moving: true } : { visible: false };
     const key = JSON.stringify(state);
     if (lastState !== key) {
       lastState = key;
@@ -109,6 +115,7 @@ function createContextBarController({ electron, onState, platform = process.plat
   function failure() {
     clearTimeout(timer);
     terminate();
+    if (moving) return resetSelection();
     if (!target || (!lock && !frame?.binding)) return;
     analysis = null;
     status = 'error';
@@ -159,14 +166,21 @@ function createContextBarController({ electron, onState, platform = process.plat
     } else if (message.type !== 'unchanged') return failure();
     else if (message.costProof !== undefined) costProof = message.costProof;
 
+    // The selected row can appear just before its local index or transcript.
+    // Split the first foreground wait once, then resume normal polling.
+    let delay = frame?.background ? 2000 : 1000;
+    if (message.type === 'missing') {
+      delay = bindingReason === 'waiting' && !lock && !frame?.background ? waitingDelay : missingInterval;
+    }
+    waitingDelay = delay === earlyCheck ? missingInterval - earlyCheck : missingInterval;
     busy = false;
     retryDelay = 2000;
     clearTimeout(timer);
-    timer = setTimeout(poll, message.type === 'missing' ? 3000 : frame?.background ? 2000 : 1000);
+    timer = setTimeout(poll, delay);
     publish();
   }
 
-  function poll() {
+  function poll(revalidate = false) {
     if (!frame || !target || (!lock && !frame.binding)) return;
     try {
       if (!worker) {
@@ -181,6 +195,7 @@ function createContextBarController({ electron, onState, platform = process.plat
       busy = true;
       timer = setTimeout(failure, 30000);
       worker.postMessage({ type: 'sample', binding: lock ? null : frame.binding, lock, sourceFingerprint,
+        ...(revalidate ? { revalidate: true } : {}),
         ...(estimateCost || (followWindow && !lock) ? { confirm: true } : {}),
         ...(frame.background && !lock ? { expectedId: confirmedId, expectedProof: confirmedProof } : {}) });
     } catch (_) { failure(); }
@@ -196,15 +211,40 @@ function createContextBarController({ electron, onState, platform = process.plat
       try { worker.postMessage({ type: 'clear' }); } catch (_) { terminate(); }
     }
     target = '';
+    moving = null;
     costId = costProof = '';
     bindingReason = undefined;
     analysis = null;
     publish();
   }
 
+  // Geometry is never a new binding. Only a verified foreground selection
+  // can suggest translating the already painted strip while polling pauses.
+  /** @param {Frame} next */
+  function suspendMove(next) {
+    if (manual || busy || !worker || next.background || next.anchor || next.binding) return false;
+    const previous = moving ?? (analysis && frame);
+    if (!previous || previous.background || previous.windowId !== next.windowId) return false;
+    if (previous.dpi === next.dpi && JSON.stringify(previous.rect) === JSON.stringify(next.rect)) {
+      return !!moving; // A heartbeat alone must not extend the deadline.
+    }
+    translating = (moving ? translating : followWindow && !!confirmedId && !!confirmedProof && !lock) &&
+      previous.dpi === next.dpi && previous.rect.width === next.rect.width && previous.rect.height === next.rect.height;
+    moving = next;
+    foregroundSelection = confirmedId = confirmedProof = '';
+    costId = costProof = '';
+    frame = null;
+    analysis = null;
+    clearTimeout(timer);
+    timer = setTimeout(() => update(null), 1300);
+    publish();
+    return true;
+  }
+
   /** @param {Frame|null} next @param {boolean} [failed] */
   function update(next, failed = false) {
     if (failed) foregroundSelection = confirmedId = '';
+    else if (next && suspendMove(next)) return;
     if (next) {
       const identity = next.binding ? JSON.stringify([next.windowId, next.binding]) : '';
       if (next.background) {
@@ -225,12 +265,23 @@ function createContextBarController({ electron, onState, platform = process.plat
       resetSelection();
       target = key;
       if (target && (lock || frame?.binding)) {
+        waitingDelay = earlyCheck;
         status = 'loading';
-        timer = setTimeout(poll, 150);
+        const verified = !lock && !frame?.background && (frame?.binding?.headerVerified || frame?.binding?.pageVerified);
+        timer = setTimeout(poll, verified ? 50 : 150);
       } else {
         status = 'unbound';
         if (worker) timer = setTimeout(terminate, 30000);
       }
+    } else if (moving) {
+      moving = null;
+      clearTimeout(timer);
+      status = 'loading';
+      poll(true);
+      // Even a same-size move can park the strip at the desktop edge.
+      // Let the same-selection recheck supply the first fit. A slow
+      // request can still show progress on the next locator heartbeat.
+      if (busy && followWindow && !lock) return;
     }
     publish();
   }

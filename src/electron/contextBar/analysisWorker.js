@@ -49,7 +49,7 @@ function invalidate() {
  * The controller clears on every selection change. An unchanged file only
  * needs a cheap stat between periodic checks for index changes or duplicates.
  * Always re-resolve before reading any content, including after an append.
- * @param {Parameters<Source['resolve']>[0] & {sourceFingerprint?:string,expectedId?:string,expectedProof?:string,confirm?:boolean}} selection
+ * @param {Parameters<Source['resolve']>[0] & {sourceFingerprint?:string,expectedId?:string,expectedProof?:string,confirm?:boolean,revalidate?:boolean}} selection
  */
 function sample(selection) {
   // No index or header read until main has pinned this source generation.
@@ -64,6 +64,9 @@ function sample(selection) {
   }
   const { resolve } = source;
   const now = performance.now();
+  // After motion, main has no visible reading. Bypass both unchanged
+  // shortcuts and recheck the binding, header, prefixes and append anchor.
+  if (selection.revalidate) current = null;
   if (current) {
     const state = change(current, current.hit, statFile(current.hit));
     if (state === 'same' && !selection.expectedId && now - current.checked < 5000) {

@@ -213,15 +213,33 @@
     return el;
   }
 
+  /** @param {Element} track @param {number[]} counts @param {number[]} [previous] */
+  function updateStack(track, counts, previous = []) {
+    // Zero-sized categories have no element. Walk the live collection in
+    // category order so adding/removing one leaves its neighbours intact.
+    let position = 0;
+    counts.forEach((n, index) => {
+      const old = previous[index];
+      if (!n) {
+        if (old) track.children[position].remove();
+        return;
+      }
+      if (!old) {
+        const segment = span(counts.length === 2 ? (index ? 'color-6' : 'meter-only') : 'color-' + index);
+        segment.style.flexGrow = String(n);
+        track.insertBefore(segment, track.children[position] ?? null);
+      } else if (old !== n) {
+        const segment = track.children[position];
+        if (segment instanceof HTMLElement) segment.style.flexGrow = String(n);
+      }
+      position++;
+    });
+  }
+
   /** @param {number[]} counts */
   function stack(counts) {
     const track = span('track');
-    counts.forEach((n, index) => {
-      if (!n) return;
-      const segment = span(counts.length === 2 ? (index ? 'color-6' : 'meter-only') : 'color-' + index);
-      segment.style.flexGrow = String(n);
-      track.append(segment);
-    });
+    updateStack(track, counts);
     return track;
   }
 
@@ -290,6 +308,36 @@
     return bar;
   }
 
+  // Measure the layout independently of the temporary visual scale. A
+  // resize during a transition must not cause another label to disappear.
+  /** @param {Element} track */
+  const layoutWidth = track => parseFloat(window.getComputedStyle(track).width);
+  /** @type {WeakMap<Element,{count:number,width:number,animations:Animation[]}>} */
+  const fitsByTrack = new WeakMap();
+
+  /** @param {HTMLElement} bar @param {Element} track @param {number} count */
+  function smoothFit(bar, track, count) {
+    const width = layoutWidth(track);
+    const last = fitsByTrack.get(track);
+    const animations = last?.animations ?? [];
+    fitsByTrack.set(track, { count, width, animations });
+    if (!last || last.count === count || !width || bar.classList.contains('locked')) return;
+    const before = animations.some(a => a.playState === 'running')
+      ? track.getBoundingClientRect().width : last.width;
+    for (const animation of animations) animation.cancel();
+    animations.length = 0;
+    if (!before || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    // Keep the right end fixed, sliding the remaining numbers together
+    // with the track's left edge. Ordinary pixel changes need no tween.
+    const readouts = bar.querySelector('.readouts');
+    if (!readouts) return;
+    animations.push(track.animate([
+      { transform: 'scaleX(' + before / width + ')' }, { transform: 'scaleX(1)' }
+    ], 55), readouts.animate([
+      { transform: 'translateX(' + (width - before) + 'px)' }, { transform: 'translateX(0)' }
+    ], 55));
+  }
+
   // Keep the display order, but drop speed first and usage last.
   // Remeasure after each removal so the next label loses its leading divider.
   function fitStrip() {
@@ -300,7 +348,7 @@
     const track = bar.querySelector('.track');
     const items = Array.from(bar.querySelectorAll('.readouts > span')).filter(el => el instanceof HTMLElement);
     for (const item of items) item.hidden = false;
-    const fits = () => track ? track.getBoundingClientRect().width >= 60 : bar.scrollWidth <= bar.clientWidth;
+    const fits = () => track ? layoutWidth(track) >= 60 : bar.scrollWidth <= bar.clientWidth;
     if (!fits() && bar.classList.contains('locked')) bar.classList.add('compact');
     let first = 0;
     while (first < items.length && !fits()) items[first++].hidden = true;
@@ -312,9 +360,10 @@
       bar.style.width = 'min(100%, 160px)';
     } else if (count < 3) {
       // One enabled number in a wide window should not stretch the chart.
-      const excess = track.getBoundingClientRect().width - 144;
+      const excess = layoutWidth(track) - 144;
       if (excess > 0) bar.style.width = Math.ceil(bar.getBoundingClientRect().width - excess) + 'px';
     }
+    if (track) smoothFit(bar, track, count);
   }
 
   /** @param {number|null} ms @param {boolean} partial */
@@ -420,11 +469,58 @@
     return card;
   }
 
+  // The preload removes the strip on invalidation. Associate the last
+  // reading with that element only, never with a later parked/reused window.
+  /** @type {WeakMap<Element, Payload>} */
+  const readings = new WeakMap();
+
+  /** @param {Element} bar @param {Payload} data */
+  function refreshReading(bar, data) {
+    const old = readings.get(bar);
+    if (!old?.segments || !data.segments || old.segments.length !== data.segments.length ||
+        old.locale !== data.locale || old.locked !== data.locked || old.width !== data.width ||
+        old.showUsage !== data.showUsage || old.showSpeed !== data.showSpeed || old.showCache !== data.showCache) return false;
+    const track = bar.querySelector('.track');
+    if (!track) return false;
+    const before = metrics(old), next = metrics(data);
+    let refit = false;
+    if (data.showSpeed && before.speed !== next.speed) {
+      const rate = bar.querySelector('.rate');
+      if (rate) rate.textContent = next.speed;
+      refit = true;
+    }
+    if (data.showCache && before.cache !== next.cache) {
+      const value = bar.querySelector('.cache')?.lastChild;
+      if (value) value.nodeValue = ' ' + next.cache;
+      refit = true;
+    }
+    if (data.showUsage) {
+      const value = bar.querySelector('.usage-value');
+      if (value && before.usage !== next.usage) {
+        value.textContent = next.usage;
+        refit = true;
+      }
+      if (old.usageWarning !== data.usageWarning) value?.classList.toggle('usage-warning', data.usageWarning);
+      if (old.meterStatus !== data.meterStatus) bar.querySelector('.used')?.classList.toggle('historical',
+        data.meterStatus === 'previous' || data.meterStatus === 'inherited');
+    }
+    updateStack(track, data.segments, old.segments);
+    readings.set(bar, data);
+    if (refit) fitStrip();
+    return true;
+  }
+
   /** @param {Payload} data */
   function render(data) {
-    document.documentElement.lang = data.locale;
-    document.body.className = data.dark ? 'dark' : '';
-    document.querySelector('main')?.replaceChildren(data.card ? detail(data) : strip(data));
+    const main = document.querySelector('main');
+    if (!main) return;
+    if (document.documentElement.lang !== data.locale) document.documentElement.lang = data.locale;
+    const theme = data.dark ? 'dark' : '';
+    if (document.body.className !== theme) document.body.className = theme;
+    if (!data.card && main.firstElementChild && refreshReading(main.firstElementChild, data)) return;
+    const content = data.card ? detail(data) : strip(data);
+    main.replaceChildren(content);
+    if (!data.card && data.segments) readings.set(content, data);
     if (data.card) {
       const header = document.querySelector('.header');
       if (header && header.scrollWidth > header.clientWidth) {

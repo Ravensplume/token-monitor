@@ -10,6 +10,20 @@ internal static class Locator
 {
     [StructLayout(LayoutKind.Sequential)]
     internal struct Bounds { public int left, top, right, bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GuiThreadInfo
+    {
+        internal int size, flags;
+        internal IntPtr active, focus, capture, menuOwner, moveSize, caret;
+        internal Bounds caretRect;
+
+        internal bool Moving(IntPtr hwnd)
+        {
+            const int GuiInMoveSize = 2;
+            return (flags & GuiInMoveSize) != 0 && active == hwnd && moveSize == hwnd;
+        }
+    }
+    [DllImport("user32")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32")] static extern bool IsIconic(IntPtr hwnd);
@@ -61,6 +75,7 @@ internal static class Locator
         internal uint pid, dpi;
         internal Bounds bounds;
         internal volatile bool background;
+        internal bool moved, translated;
 
         internal bool Same(Frame other)
         {
@@ -137,7 +152,8 @@ internal static class Locator
 
     static readonly Stopwatch clock = Stopwatch.StartNew();
     static readonly ManualResetEvent stop = new ManualResetEvent(false);
-    static readonly ManualResetEvent ready = new ManualResetEvent(false);
+    static readonly AutoResetEvent ready = new AutoResetEvent(false);
+    static readonly AutoResetEvent changed = new AutoResetEvent(false);
     static volatile Frame active;
     static volatile Sample latest;
 
@@ -157,19 +173,66 @@ internal static class Locator
 
     internal static Frame Track(Frame frame)
     {
-        if (frame == null || !frame.Same(active) || (active.background && !frame.background)) active = frame;
-        else active.background = frame.background;
+        var previous = active;
+        if (frame == null && previous == null) return null;
+        if (frame == null || !frame.Same(previous) || (previous.background && !frame.background)) {
+            if (frame != null) {
+                frame.moved = previous != null && previous.hwnd == frame.hwnd &&
+                    previous.pid == frame.pid && !frame.Same(previous);
+                frame.translated = frame.moved && !previous.background && !frame.background &&
+                    previous.dpi == frame.dpi &&
+                    previous.bounds.right - previous.bounds.left == frame.bounds.right - frame.bounds.left &&
+                    previous.bounds.bottom - previous.bounds.top == frame.bounds.bottom - frame.bounds.top;
+            }
+            active = frame;
+            changed.Set();
+        } else previous.background = frame.background;
         return active;
+    }
+
+    static bool Dragging(IntPtr hwnd)
+    {
+        var info = new GuiThreadInfo { size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        return GetGUIThreadInfo(0, ref info) && info.Moving(hwnd);
+    }
+
+    internal static bool WaitForProbe(Frame frame, bool follow, Func<IntPtr, bool> dragging, Func<int, bool> interrupted)
+    {
+        if (interrupted(40)) return false;
+        if (!follow || !frame.translated) return true;
+        // Direction changes can be quiet for longer than the normal debounce.
+        // A new frame or shutdown wakes us immediately. Bound a stationary
+        // hold well inside the 1300 ms selection lease, even if no end arrives.
+        for (int i = 0; i < 20 && !frame.background && dragging(frame.hwnd); i++) {
+            if (interrupted(12)) return false;
+        }
+        return true;
+    }
+
+    internal static int NextProbeDelay(Frame frame, bool follow, bool first, UiProbe.Result result)
+    {
+        if (frame.background) return 1000;
+        // Publish a missing gap immediately. A footer can be between layouts
+        // just after a translation. Recheck it once, without caching a gap.
+        if (follow && first && frame.translated && (result == null || !result.anchor.HasValue)) return 25;
+        return 600;
     }
 
     // The UIA provider may stall. Keep it off the foreground loop and allow at
     // most one outstanding call. A new activation always gets a new frame token.
-    static void Observe()
+    static void Observe(bool follow)
     {
         UIA.IUIAutomation ui = null;
+        var wake = new WaitHandle[] { stop, changed };
         while (!stop.WaitOne(0)) {
+            // Consume notifications before taking the token. Changes during
+            // the probe wake the next iteration without queuing extra scans.
+            changed.Reset();
             var frame = active;
-            if (frame == null) { stop.WaitOne(100); continue; }
+            if (frame == null) { WaitHandle.WaitAny(wake); continue; }
+            bool first = latest == null || latest.frame != frame;
+            if (frame.moved && first &&
+                !WaitForProbe(frame, follow, Dragging, ms => WaitHandle.WaitAny(wake, ms) != WaitHandle.WaitTimeout)) continue;
             var sample = new Sample { frame = frame, started = clock.ElapsedMilliseconds };
             try {
                 if (ui == null) ui = new UIA.CUIAutomation();
@@ -184,7 +247,7 @@ internal static class Locator
                 }
             } catch (Exception) { sample.result = null; ui = null; }
             if (active == frame) { latest = sample; ready.Set(); }
-            for (int i = 0; i < (frame.background ? 10 : 6) && active == frame; i++) if (stop.WaitOne(100)) return;
+            WaitHandle.WaitAny(wake, NextProbeDelay(frame, follow, first, sample.result));
         }
     }
 
@@ -214,20 +277,26 @@ internal static class Locator
         }
     }
 
-    internal static void Run(bool once, Func<Frame> foreground)
+    internal static void Run(bool once, Func<Frame> foreground, bool follow = false)
     {
         if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) { Console.WriteLine(Hidden); return; }
         active = foreground();
         if (!once) new Thread(WatchParent) { IsBackground = true }.Start();
-        if (!once || active != null) new Thread(Observe) { IsBackground = true }.Start();
+        if (!once || active != null) new Thread(() => Observe(follow)) { IsBackground = true }.Start();
         if (once) WaitForSample(foreground, ready.WaitOne);
 
         string previous = null;
         long sent = 0;
+        var events = new WaitHandle[] { stop, ready };
+        long movingUntil = 0;
         do {
+            var before = active;
             Track(foreground());
             var sample = latest;
             long now = clock.ElapsedMilliseconds;
+            // While dragging, track only the inexpensive window bounds more
+            // frequently. Flush a verified UIA result as soon as it arrives.
+            if (before != active && active != null && active.moved) movingUntil = now + 200;
             string line = Encode(active, sample != null && Fresh(active, sample.frame, now - sample.started)
                 ? sample.result : null);
             if (line != previous || now - sent >= 1000) {
@@ -235,7 +304,7 @@ internal static class Locator
                 previous = line;
                 sent = now;
             }
-        } while (!once && !stop.WaitOne(100));
+        } while (!once && WaitHandle.WaitAny(events, clock.ElapsedMilliseconds < movingUntil ? 25 : 100) != 0);
     }
 
     static int Main(string[] args)
@@ -244,7 +313,7 @@ internal static class Locator
         bool follow = args.Length == 1 && args[0] == "--follow-window";
         if (args.Length > 0 && !once && !follow && !(args.Length == 1 && args[0] == "--watch")) return 2;
         try {
-            if (follow) Run(false, new Follower().Poll);
+            if (follow) Run(false, new Follower().Poll, true);
             else Run(once, Foreground);
         }
         catch (IOException) { return 0; }

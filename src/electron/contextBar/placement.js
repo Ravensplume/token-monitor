@@ -4,7 +4,7 @@
 /** @typedef {Electron.Rectangle} Rect */
 /** @typedef {Pick<Electron.Screen,'screenToDipRect'|'dipToScreenRect'|'getDisplayMatching'>} Screen */
 /** @typedef {{manual?:boolean,offsetX?:number,offsetY?:number}} Position */
-/** @typedef {{rect:Rect,anchor:Rect|null,mode:'auto'|'locked',status?:string,analysis?:{context:unknown}|null}} Target */
+/** @typedef {{rect:Rect,anchor:Rect|null,mode:'auto'|'locked',dpi?:number,layer?:object,status?:string,analysis?:{context:unknown}|null}} Target */
 
 const HEIGHT = 24;
 const WIDTH = 360;
@@ -30,7 +30,7 @@ function intersect(a, b) {
  * window at the scale of whichever monitor happens to contain its centre.
  * @param {Screen} screen @param {Target} target @param {Position} position
  */
-function placeBar(screen, { rect, anchor, mode, status, analysis }, { manual, offsetX = 0, offsetY = 0 }) {
+function placeBar(screen, { rect, anchor, mode, dpi, layer, status, analysis }, { manual, offsetX = 0, offsetY = 0 }) {
   const area = manual ? rect : anchor;
   if (!area) return null;
   const { workArea } = screen.getDisplayMatching(screen.screenToDipRect(null, area));
@@ -49,6 +49,12 @@ function placeBar(screen, { rect, anchor, mode, status, analysis }, { manual, of
   if (roundTrip.x + roundTrip.width > clipped.x + clipped.width) space.width--;
   if (roundTrip.y + roundTrip.height > clipped.y + clipped.height) space.height--;
   if (space.height < HEIGHT || space.width < 80) return null;
+  // A freshly sampled toolbar can round either edge inward on release.
+  // Reserve space on fractional scales without reducing the minimum width.
+  if (!manual && mode === 'auto' && layer && dpi && dpi % 96 && space.width >= 84) {
+    space.x += 2;
+    space.width -= 4;
+  }
   const textOnly = status && status !== 'estimated' && status !== 'partial' && !analysis?.context;
   const width = Math.min(space.width, textOnly ? (mode === 'locked' ? 182 : 116) : WIDTH);
   const right = space.x + space.width - width;

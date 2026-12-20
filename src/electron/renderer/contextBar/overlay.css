@@ -66,6 +66,7 @@ body {
 
 .strip {
   margin-inline-start: auto;
+  overflow: clip;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -78,7 +79,7 @@ body {
   font-size: 12px;
 }
 
-.strip .track { flex: 1; min-width: 0; }
+.strip .track { flex: 1; min-width: 0; transform-origin: right center; }
 .track > span { flex-basis: 0; }
 .binding { color: var(--ink); font-weight: 600; }
 .notice { color: var(--warning); }

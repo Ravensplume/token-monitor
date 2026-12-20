@@ -115,6 +115,29 @@ test('lazy offline tokenizer counts multilingual text, code and literal specials
   assert.equal(result.counts.user, expected.reduce((sum, n) => sum + n, 0));
 });
 
+test('returning to identical long text avoids segmentation but edits and whitespace are recounted', t => {
+  const encoding = require('gpt-tokenizer/encoding/o200k_base');
+  const spy = t.mock.method(encoding, 'countTokens');
+  const text = 'alpha 你好 🤖 <|endoftext|> '.repeat(80);
+  const { read, write, analyzer } = fixture(t, [meta(), user(text)], null);
+  const original = read();
+  assert.ok(original.counts.user > 0);
+  const calls = spy.mock.callCount();
+  assert.ok(calls > 1);
+  analyzer.clear();
+  assert.deepEqual(read(), original);
+  assert.equal(spy.mock.callCount(), calls);
+  // The robot spans UTF-16 offsets 1023/1024 unless the text is indented.
+  for (const [next, split] of [[text.trim(), 1023], [' ' + text, 1024], [text + ' changed', 1023]]) {
+    const before = spy.mock.callCount();
+    write([meta(), user(next)]);
+    const changed = read();
+    assert.ok(spy.mock.callCount() > before);
+    assert.equal(changed.counts.user, [next.slice(0, split), next.slice(split, split + 1024), next.slice(split + 1024)]
+      .reduce((n,s) => n + encoding.encode(s, { disallowedSpecial: new Set() }).length, 0));
+  }
+});
+
 test('computes five shares from visible text, keeps official usage separate, discloses no text', t => {
   const secret = 'private-synthetic-string';
   const { read } = fixture(t, [
@@ -543,6 +566,49 @@ test('new chat has no shares, ignores event copies and cumulative usage', t => {
     event('token_count', { info: { total_token_usage: { total_tokens: 55 }, model_context_window: 100 } })]);
   assert.equal(read().status, 'unavailable');
   for (const key of ['counts', 'shares', 'total', 'context']) assert.equal(read()[key], null);
+});
+
+test('cold replay counts only the surviving prompt, keeping work, receipts and rollback checkpoints', t => {
+  const seen = [];
+  const { read, append } = fixture(t, [
+    meta({ base_instructions: 'base' }), user('x'.repeat(300000)), accounting(), tokens(),
+    event('task_complete', { turn_id: 'first', duration_ms: 4500 }),
+    replacement([message('assistant', 'obsolete')]), event('task_started'), user('old'),
+    replacement([message('assistant', 'kept')]), event('context_compacted'),
+    user('now'), accounting(), tokens()
+  ], text => { seen.push(text.length); return text.length; });
+  const result = read();
+  assert.equal(result.total, 11);
+  assert.equal(result.activity.workMs, 4500);
+  assert.equal(result.activity.compactions, 2);
+  assert.equal(result.metrics.cacheHitRate, null);
+  assert.deepEqual(seen, [4, 4, 3]);
+  append([event('thread_rolled_back', { num_turns: 1 }), user('next')]);
+  assert.equal(read().total, 12);
+});
+
+test('a nested compaction label cannot discard live prompt text', t => {
+  const { read } = fixture(t, [meta(), user('a'.repeat(300000)),
+    event('notice', { nested: { type: 'compacted' } }), user('now')]);
+  assert.equal(read().total, 300003);
+});
+
+test('a replacement on the leaf supersedes inherited text but keeps verified parent activity', t => {
+  const { fingerprint } = require('../../src/electron/contextBar/binding');
+  const seen = [];
+  const { hit, read } = fixture(t, [meta(), replacement([message('user','final')])],
+    text => { seen.push(text.length); return text.length; });
+  const file = hit.file + '.parent';
+  fs.writeFileSync(file, lines([user('a'.repeat(300000)),
+    event('task_complete', { turn_id: 'work', duration_ms: 1234 })]));
+  const stat = fs.lstatSync(file, { bigint: true });
+  hit.prefixes = [{ file, version: fingerprint(stat), start: 0, end: Number(stat.size), first: 1, limit: 3 }];
+  const result = read();
+  assert.equal(result.activity.workMs, 1234);
+  assert.equal(result.total, 5);
+  assert.deepEqual(seen, [5]);
+  hit.prefixes[0].limit++;
+  assert.equal(read(), null);
 });
 
 test('replacement history supersedes earlier text and opaque summaries never revive it', t => {

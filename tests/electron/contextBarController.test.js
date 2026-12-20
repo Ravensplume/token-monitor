@@ -216,6 +216,188 @@ test('split frames, position bursts and heartbeats reuse a single selection and 
   }
 });
 
+const moved = dx => ({ ...frame, rect: { ...frame.rect, x: frame.rect.x + dx },
+  anchor: { ...frame.anchor, x: frame.anchor.x + dx } });
+const moving = dx => ({ ...moved(dx), binding: null, anchor: null });
+
+test('a move sends only a geometry hint until the foreground selection is revalidated', t => {
+  const c = fixture(t);
+  c.configure({ ...enabled, followWindow: true });
+  c.send(); c.tick(150);
+  const [worker] = c.workers;
+  worker.reply({ ...result, confirmedId: nativeSessionId });
+  for (const dx of [10, 30, 60]) {
+    c.send(moving(dx));
+    assert.deepEqual(c.last(), { visible:false, moving:true });
+    c.tick(100);
+  }
+  assert.equal(worker.messages.length, 1);
+  const beforeRecheck = c.states.length;
+  c.send(moved(60));
+  assert.equal(c.states.length, beforeRecheck, 'no loading layout before the verified reading');
+  assert.deepEqual(c.last(), {visible:false,moving:true});
+  assert.equal(worker.messages.at(-1).revalidate, true);
+  worker.reply({ ...result, analysis: { status: 'estimated', total: 45 }, confirmedId: nativeSessionId });
+  assert.equal(c.last().analysis.total, 45);
+  assert.equal(c.last().anchor.x, frame.anchor.x + 60);
+  c.send({ ...moved(60), background: true });
+  assert.equal(c.last().layer.background, true);
+});
+
+test('when translation has parked at the edge a slow recheck can still report progress', t => {
+  const c=fixture(t);
+  c.configure({...enabled,followWindow:true});
+  c.send(); c.tick(150);
+  const worker=c.workers[0];
+  worker.reply({...result,confirmedId:nativeSessionId});
+  c.send(moving(-300));
+  c.send(moved(-300));
+  assert.equal(worker.messages.at(-1).revalidate,true);
+  assert.deepEqual(c.last(),{visible:false,moving:true});
+  c.tick(1000); c.send(moved(-300));
+  assert.equal(c.last().status,'loading');
+  assert.equal(c.last().analysis,null);
+  worker.reply({type:'missing',reason:'ambiguous'});
+  assert.equal(c.last().analysis,null);
+  assert.equal(c.last().status,'unbound');
+});
+
+test('an occupied composer retracts on release even when the selected thread still matches', t => {
+  const c=fixture(t);
+  c.configure({...enabled,followWindow:true});
+  c.send(); c.tick(150);
+  const worker=c.workers[0];
+  worker.reply({...result,confirmedId:nativeSessionId});
+  c.send(moving(15));
+  assert.ok(c.last().moving);
+  c.send({...moved(15),anchor:null});
+  assert.deepEqual(c.last(),hidden);
+  assert.equal(worker.messages.at(-1).type,'clear');
+  c.tick(25);
+  assert.deepEqual(c.last(),hidden);
+  c.send(moved(15));
+  assert.equal(c.last().analysis,null);
+  c.tick(150);
+  assert.equal(worker.messages.at(-1).type,'sample');
+  assert.equal(c.last().analysis,null);
+  worker.reply({...result,confirmedId:nativeSessionId});
+  assert.equal(c.last().analysis.total,21);
+});
+
+for (const change of ['DPI change', 'resize', 'combined change']) {
+  test(`after a ${change} the hidden strip resumes with one verified layout`, t => {
+    const c = fixture(t);
+    c.configure({ ...enabled, followWindow:true });
+    c.send(); c.tick(150);
+    const [worker] = c.workers;
+    worker.reply({ ...result, confirmedId:nativeSessionId });
+    const next = { ...moved(500), dpi:change === 'resize' ? frame.dpi : 168 };
+    if (change !== 'DPI change') next.rect = { ...next.rect, width:1500, height:1000 };
+    c.send({ ...next, anchor:null, binding:null });
+    assert.deepEqual(c.last(), hidden);
+    const count = c.states.length;
+    c.send(next);
+    assert.equal(worker.messages.at(-1).revalidate,true);
+    c.tick(22);
+    worker.reply({ ...result, confirmedId:nativeSessionId });
+    assert.deepEqual(c.states.slice(count).map(s => s.status),['estimated']);
+    assert.deepEqual(c.last().rect,next.rect);
+    assert.equal(c.last().dpi,next.dpi);
+  });
+}
+
+test('a slow recheck after crossing monitors still reports progress and refuses a stale session', t => {
+  const c = fixture(t);
+  c.configure({ ...enabled, followWindow:true });
+  c.send(); c.tick(150);
+  const [worker] = c.workers;
+  worker.reply({ ...result, confirmedId:nativeSessionId });
+  const next = { ...moved(1500), dpi:168 };
+  c.send({ ...next, anchor:null, binding:null });
+  c.send(next);
+  assert.deepEqual(c.last(),hidden);
+  c.tick(1000);
+  c.send(next);
+  assert.equal(c.last().status,'loading');
+  assert.equal(c.last().analysis,null);
+  c.send(hidden);
+  worker.reply({ ...result, confirmedId:nativeSessionId });
+  assert.deepEqual(c.last(),hidden);
+});
+
+test('a move hint ends on focus loss or a resize, even before a fresh binding arrives', t => {
+  const c = fixture(t);
+  c.configure({ ...enabled, followWindow: true });
+  for (const stop of [hidden, { ...moving(60), dpi: 192 },
+    { ...moving(60), rect: { ...frame.rect, width: 1450 } }]) {
+    c.send(); c.tick(150);
+    c.workers.at(-1).reply({ ...result, confirmedId: nativeSessionId });
+    c.send(moving(20));
+    assert.ok(c.last().moving);
+    c.send(stop);
+    assert.deepEqual(c.last(), hidden);
+    c.send(hidden);
+  }
+});
+
+test('a move cannot retain history across another binding, focus loss, or a stalled locator', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send(); c.tick(150);
+  const [worker] = c.workers;
+  worker.reply();
+  c.send(moving(20));
+  c.send({ ...moved(20), binding: { ...binding, titleHash: '3'.repeat(64) } });
+  assert.equal(worker.messages.at(-1).type, 'clear');
+  assert.equal(c.last().analysis, null);
+  c.tick(150);
+  assert.ok(!worker.messages.at(-1).revalidate);
+  worker.reply();
+  c.send(moving(50));
+  c.send(hidden);
+  assert.equal(worker.messages.at(-1).type, 'clear');
+  c.send(); c.tick(150); worker.reply();
+  c.send(moving(80)); c.tick(1000);
+  c.send(moving(80)); c.tick(300); // an identical heartbeat cannot extend a stalled move
+  assert.equal(worker.messages.at(-1).type, 'clear');
+  assert.deepEqual(c.last(), hidden);
+  c.send(moved(80)); c.tick(150);
+  assert.ok(!worker.messages.at(-1).revalidate);
+});
+
+test('a move during analysis cancels the busy worker and rejects its late data', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send(); c.tick(150);
+  const [worker] = c.workers;
+  c.send(moving(10)); c.send(moved(10));
+  worker.reply();
+  assert.ok(worker.terminated);
+  assert.equal(c.last().analysis, null);
+});
+
+test('double-checked foreground labels start promptly and rapid changes only sample the final selection', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  const header = { titleHash: '5'.repeat(64), headerVerified: true };
+  const page = { ...binding, pageVerified: true };
+  c.send({ ...frame, binding: header });
+  c.tick(25);
+  c.send({ ...frame, binding: page });
+  c.tick(75);
+  assert.equal(c.workers.length, 1);
+  const [worker] = c.workers;
+  assert.deepEqual(worker.messages.map(m => m.binding), [page]);
+  worker.reply();
+  c.send({ ...frame, binding: header });
+  c.tick(75);
+  assert.deepEqual(worker.messages.at(-1).binding, header);
+  worker.reply();
+  c.send();
+  c.tick(75);
+  assert.equal(worker.messages.at(-1).type, 'clear');
+});
+
 test('shrinking to a verified header requests a fresh binding and never keeps the prior display', t => {
   const c = fixture(t);
   c.configure(enabled);
@@ -252,6 +434,54 @@ test('only an explicit sidebar page match reaches the resolver and rechecks the 
   assert.deepEqual(worker.messages.at(-1).binding, confirmed);
   c.send({ ...frame, binding: { ...confirmed, pageVerified: 'true' } });
   assert.equal(c.last().visible, false);
+});
+
+test('a newly indexed foreground selection recovers promptly without continuous fast polling', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send(); c.tick(150);
+  const [worker] = c.workers;
+  worker.reply({ type: 'source', fingerprint: 'f'.repeat(64) });
+  const waiting = { type: 'missing', reason: 'waiting' };
+  worker.reply(waiting);
+  assert.equal(c.last().bindingReason, 'waiting');
+  assert.equal(c.last().analysis, null);
+  c.tick(500);
+  worker.reply();
+  assert.equal(c.last().analysis?.total, 21);
+
+  const next = { ...frame, windowId: '11:44' };
+  c.send(next); c.tick(150);
+  worker.reply(waiting);
+  assert.equal(c.last().analysis, null);
+  const n = worker.messages.length;
+  c.tick(500);
+  assert.equal(worker.messages.length, n + 1);
+  worker.reply(waiting);
+  c.send(next); c.tick(1500); c.send(next); c.tick(999);
+  assert.equal(worker.messages.length, n + 1);
+  c.tick(1);
+  assert.equal(worker.messages.length, n + 2);
+  worker.reply(waiting);
+  c.send(next); c.tick(1500); c.send(next); c.tick(1499);
+  assert.equal(worker.messages.length, n + 2);
+  c.tick(1);
+  assert.equal(worker.messages.length, n + 3);
+});
+
+test('a pending early check is cancelled on switch and does not accelerate ambiguous matches', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send(); c.tick(150);
+  const [worker] = c.workers;
+  worker.reply({ type: 'missing', reason: 'waiting' });
+  c.tick(100);
+  c.send({ ...frame, windowId: '11:33' }); c.tick(150);
+  worker.reply({ type: 'missing', reason: 'ambiguous' });
+  const n = worker.messages.length;
+  c.tick(1000);
+  assert.equal(worker.messages.length, n);
+  assert.equal(c.last().bindingReason, 'ambiguous');
 });
 
 test('a conflict retracts old numbers and only exposes the reason until recovery', t => {

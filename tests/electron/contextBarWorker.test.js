@@ -186,6 +186,20 @@ if (!isMainThread) {
   test('isolated worker handles append, truncation, disappearance and verified recovery', async t => {
     await exerciseWorker(workspace(t));
   });
+  test('after movement the worker resolves the index again and sends a complete verified reading', async t => {
+    const root = workspace(t);
+    const file = fixture(root);
+    const { sample } = probe(t, root);
+    const request = { type: 'sample', binding, confirm: true };
+    const first = await sample(request);
+    assert.equal(first.type, 'result');
+    request.revalidate = true;
+    assert.deepEqual(await sample(request), first);
+    fs.appendFileSync(file, question);
+    assert.equal((await sample(request)).analysis.total, 4);
+    fs.writeFileSync(path.join(root, 'session_index.jsonl'), '');
+    assert.equal((await sample(request)).type, 'missing');
+  });
   test('restarted worker rejects a redirected junction before opening the same locked key and UUID', async t => {
     const root = workspace(t);
     const other = path.join(root, 'other');

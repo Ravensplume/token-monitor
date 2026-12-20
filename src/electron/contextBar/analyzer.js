@@ -12,6 +12,7 @@ const { transcriptSource, read } = require('./transcriptIO');
 
 const HEADER_LIMIT = 8 * 1024 * 1024;
 const ROW_LIMIT = 16 * 1024 * 1024;
+const REPLAY_CHUNK = 256 * 1024;
 const decoder = new TextDecoder('utf8', { fatal: true });
 
 // No carry buffer survives a refresh. Resume at the last committed newline,
@@ -63,12 +64,37 @@ function localStat(file) {
 /** @typedef {Pick<import('./binding').Bound,'file'|'nativeSessionId'|'prefixes'|'leafVersion'>} Hit */
 /** @typedef {{file:string, identity:string, version:string, size:number, offset:number, anchor:string, stagedTail:boolean, history:InstanceType<typeof ContextHistory>}} Cache */
 
+// A top-level durable compaction unconditionally resets the prompt.
+// A missed hint costs extra tokenization; a nested label must never cut history.
+/** @param {Source} fd @param {number} start @param {number} end */
+function lastCompaction(fd, start, end) {
+  let cutoff = 0;
+  for (const { bytes, next } of records(fd, start, end, REPLAY_CHUNK)) {
+    if (!bytes?.includes('"compacted"')) continue;
+    try {
+      if (JSON.parse(decoder.decode(bytes))?.type === 'compacted') cutoff = next;
+    } catch { /* replay handles malformed records */ }
+  }
+  return cutoff;
+}
+
+const skipCount = () => 0;
+
 /** @param {Cache['history']} history @param {Source} fd @param {number} start @param {number} end
- * @param {import('./binding').Prefix} [range] */
-function replay(history, fd, start, end, range) {
+ * @param {{range?:import('./binding').Prefix, prefixes?:import('./binding').Prefix[]}} [cold] */
+function replay(history, fd, start, end, cold) {
+  // On cold reads still replay every event for activity, receipts and model
+  // changes. Only skip token counts that a later reset will discard.
+  const count = history.count;
+  const { range, prefixes } = cold ?? {};
+  const scan = cold && count !== skipCount && (prefixes?.length || end - start > REPLAY_CHUNK);
+  let cutoff = scan ? lastCompaction(fd, start, end) : 0;
+  if (cutoff) history.count = skipCount;
+  for (const prefix of prefixes ?? []) inherit(history, prefix);
+  if (prefixes?.length && history.context) history.meterStatus = 'inherited';
   let offset = start;
   let ordinal = range?.first ?? 0;
-  for (const { bytes, next } of records(fd, start, end, 256 * 1024)) {
+  for (const { bytes, next } of records(fd, start, end, REPLAY_CHUNK)) {
     offset = next;
     if (range && ordinal >= range.limit) throw new Error('Parent exceeds inherited ordinal');
     if (!bytes) {
@@ -90,8 +116,13 @@ function replay(history, fd, start, end, range) {
     }
     if (range && record?.ordinal != null && record.ordinal !== ordinal) throw new Error('Parent ordinal mismatch');
     ordinal++;
+    if (cutoff && next === cutoff && record?.type === 'compacted') {
+      history.count = count;
+      cutoff = 0;
+    }
     history.apply(record, range?.ancestor);
   }
+  if (cutoff) throw new Error('Compaction changed during replay');
   if (range && ordinal !== range.limit) throw new Error('Incomplete inherited range');
   return offset;
 }
@@ -104,7 +135,7 @@ function inherit(history, prefix) {
   const fd = fs.openSync(prefix.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     if (version(fs.fstatSync(fd, { bigint: true })) !== prefix.version ||
-        replay(history, transcriptSource(prefix.file,fd), prefix.start, prefix.end, prefix) !== prefix.end) throw new Error('Incomplete parent');
+        replay(history, transcriptSource(prefix.file,fd), prefix.start, prefix.end, { range: prefix }) !== prefix.end) throw new Error('Incomplete parent');
   } finally { fs.closeSync(fd); }
 }
 
@@ -141,13 +172,11 @@ function createContextAnalyzer(options = {}) {
         history: new ContextHistory(meta.payload, options.count ?? countText)
       };
       if (typeof meta.timestamp === 'string') cache.history.updatedAt = Date.parse(meta.timestamp) || 0;
-      for (const prefix of prefixes ?? []) inherit(cache.history, prefix);
-      if (prefixes?.length && cache.history.context) cache.history.meterStatus = 'inherited';
     }
     const { history } = cache;
     if (cache.version !== expected) {
       cache.anchor = anchor(source, size);
-      cache.offset = replay(history, source, cache.offset, size);
+      cache.offset = replay(history, source, cache.offset, size, cache.version ? undefined : { prefixes });
       // A valid final object need not have a trailing newline. If it grows,
       // rebuild instead of applying that provisional record a second time.
       if (cache.offset < size && size - cache.offset <= ROW_LIMIT) {
