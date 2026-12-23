@@ -110,10 +110,12 @@ Two buttons form the left group. A wide model selector and two icons form
 the right group. Reserve the same 8 DIP padding on each side of the gap
 and require at least 80 DIP of usable width.
 
-The composer may place thumbnail buttons before the editor. The locator
-accepts only visible buttons contained above that editor and still requires
-the original action row, native indicator and padded gap. It never reads
-editor values or attachment names. A question panel above an intact
+The composer may place thumbnail buttons before the editor. A grouped
+thumbnail must have exactly two visible buttons, one matching the preview
+and one small action at its top-right corner. The entire preview including
+the corner action must fit inside the composer above the editor. Both
+layouts still require the original action row, native indicator and padded
+gap. The locator never reads editor values or attachment names. A question panel above an intact
 composer does not disqualify it. If a reply field replaces the toolbar,
 automatic placement hides the strip until a safe gap returns.
 

@@ -427,11 +427,48 @@ internal sealed class UiProbe
         public Bounds box;
     }
 
+    // Newer composers wrap a thumbnail and its top-right action in a group.
+    // The action can extend outside the thumbnail, but never outside the
+    // composer or into the editor. Pass their full footprint to ComposerGap.
+    bool ThumbnailGroup(Element group, int depth, out Bounds bounds)
+    {
+        bounds = Box(group);
+        double side = (double)bounds.right - bounds.left;
+        if (group.CurrentIsOffscreen != 0 || side < 48 * scale ||
+            Math.Abs(side - ((double)bounds.bottom - bounds.top)) > 2) return false;
+        var thumbnail = walker.GetFirstChildElement(group);
+        if (thumbnail == null) return false;
+        Spend(depth + 1);
+        if (!Is(thumbnail, Button) || thumbnail.CurrentIsOffscreen != 0 ||
+            !Box(thumbnail).Equals(bounds)) return false;
+        var action = walker.GetNextSiblingElement(thumbnail);
+        if (action == null) return false;
+        Spend(depth + 1);
+        if (!Is(action, Button) || action.CurrentIsOffscreen != 0) return false;
+        if (walker.GetNextSiblingElement(action) != null) { Spend(depth + 1); return false; }
+        var corner = Box(action);
+        double width = (double)corner.right - corner.left;
+        double height = (double)corner.bottom - corner.top;
+        if (width < 12 * scale || width > 20 * scale || Math.Abs(width - height) > 2 ||
+            corner.left >= bounds.right || corner.right <= bounds.right ||
+            corner.top >= bounds.top || corner.bottom <= bounds.top) return false;
+        bounds.right = corner.right;
+        bounds.top = corner.top;
+        return true;
+    }
+
     IEnumerable<FooterItem> FooterItems(Element row, int depth)
     {
+        bool beforeEditor = true;
         for (var c = walker.GetFirstChildElement(row); c != null; c = walker.GetNextSiblingElement(c)) {
             Spend(depth + 1);
             int kind = c.CurrentControlType;
+            Bounds preview;
+            if (beforeEditor && kind == Group && ThumbnailGroup(c, depth + 1, out preview)) {
+                yield return new FooterItem { kind = Button, box = preview };
+                continue;
+            }
+            if (kind == Edit) beforeEditor = false;
             if (kind != Button && kind != Edit && kind != Image) {
                 yield return new FooterItem { kind = kind };
                 yield break;

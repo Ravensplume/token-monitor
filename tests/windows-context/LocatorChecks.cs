@@ -709,6 +709,73 @@ static class LocatorChecks
             "do not cover the follow-up edit field");
     }
 
+    static void GroupedAttachment()
+    {
+        const int Group = 50026, Button = 50000, Edit = 50004, Image = 50006;
+        var frame = new Locator.Frame { pid = 7, dpi = 168, bounds = Box(0, 0, 1984, 1600) };
+        // Relative geometry from a 175% display. The small corner button
+        // extends seven pixels outside the thumbnail on both axes.
+        var thumb = Box(521, 1194, 214, 214);
+        var corner = Box(714, 1187, 28, 28);
+        Func<Node> group = () => new Node(Group, thumb, new Node(Button, thumb), new Node(Button, corner));
+        int extension = 0;
+        bool secondImage = false;
+        Func<Node, bool, Bounds?> locate = (prefix, after) => {
+            var row = new List<Node>();
+            if (prefix != null && !after) row.Add(prefix);
+            if (secondImage) {
+                var second = Box(750, 1194 - extension, 214, 214);
+                row.Add(new Node(Group, second, new Node(Button, second),
+                    new Node(Button, Box(943, 1187 - extension, 28, 28))));
+            }
+            row.Add(new Node(Edit, Box(521, 1425 - extension, 1247, 70 + extension)));
+            if (prefix != null && after) row.Add(prefix);
+            row.Add(new Node(Button, Box(514, 1509, 50, 49)));
+            row.Add(new Node(Button, Box(563, 1509, 122, 49)));
+            row.Add(new Node(Image, Box(1395, 1519, 29, 29)));
+            row.Add(new Node(Button, Box(1430, 1509, 219, 49)));
+            row.Add(new Node(Button, Box(1662, 1509, 50, 49)));
+            row.Add(new Node(Button, Box(1725, 1509, 50, 49)));
+            return ReadTree(frame, null, new Node(Group,
+                Box(500, 1173 - extension, 1289, 399 + extension), row.ToArray())).anchor;
+        };
+        var gap = locate(null, false);
+        Check(gap.HasValue && gap.Value.left == 699 && gap.Value.right == 1381, "measured action gap");
+        Check(gap.Equals(locate(group(), false)), "grouped attachment must preserve the toolbar gap");
+        Check(gap.Equals(locate(new Node(Button, thumb), false)), "old thumbnail button");
+        secondImage = true;
+        Check(gap.Equals(locate(group(), false)), "two grouped thumbnails");
+        Check(gap.Equals(locate(new Node(Button, thumb), false)), "mixed thumbnail formats");
+        extension = 105;
+        Check(gap.Equals(locate(null, false)), "grouped thumbnail above multiline editor");
+        secondImage = false;
+        extension = 0;
+        Check(!locate(group(), true).HasValue, "group in action row");
+        var clipped = Box(1575, 1194, 214, 214);
+        Check(!locate(new Node(Group, clipped, new Node(Button, clipped), new Node(Button,
+            Box(1768, 1187, 28, 28))), false).HasValue, "corner outside the composer");
+        var hidden = group();
+        hidden.first.next.offscreen = true;
+        Check(!locate(hidden, false).HasValue, "hidden corner button");
+        var hiddenGroup = group();
+        hiddenGroup.offscreen = true;
+        Check(!locate(hiddenGroup, false).HasValue, "hidden group");
+        Check(!locate(new Node(Group, thumb, new Node(Button, thumb)), false).HasValue, "missing corner button");
+        Check(!locate(new Node(Group, thumb, new Node(Button, thumb), new Node(Button, corner),
+            new Node(Button, Box(701, 1509, 48, 49))), false).HasValue, "third button occupying gap");
+        Check(!locate(new Node(Group, thumb, new Node(Edit, thumb), new Node(Button, corner)), false).HasValue,
+            "nested edit field");
+        Check(!locate(new Node(Group, thumb, new Node(Button, Box(521, 1194, 214, 300)),
+            new Node(Button, corner)), false).HasValue, "oversized preview button");
+        Check(!locate(new Node(Group, thumb, new Node(Button, thumb), new Node(Button, Box(692, 1187, 50, 50))),
+            false).HasValue, "oversized corner button");
+        Check(!locate(new Node(Group, thumb, new Node(Button, thumb), new Node(Button, Box(706, 1495, 28, 28))),
+            false).HasValue, "button outside preview corner");
+        var overlapping = Box(521, 1224, 214, 214);
+        Check(!locate(new Node(Group, overlapping, new Node(Button, overlapping), new Node(Button,
+            Box(714, 1217, 28, 28))), false).HasValue, "thumbnail overlaps editor");
+    }
+
     static void Main(string[] args)
     {
         if (args.Length != 0) { Locator.Run(args[0] == "--once", delegate { return null; }); return; }
@@ -728,6 +795,7 @@ static class LocatorChecks
         RoundedFooter();
         LegacyComposer();
         AttachmentComposer();
+        GroupedAttachment();
         Check(UiProbe.Current("level=1;current=page;other=false"), "current");
         Check(!UiProbe.Current("notcurrent=page;current=false"), "not current");
         Check(UiProbe.Unique(1, 1) && !UiProbe.Unique(2, 1) && !UiProbe.Unique(1, 2) &&
