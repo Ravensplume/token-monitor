@@ -41,15 +41,17 @@ Acceptance must cover installation without execution, explicit revision trust, o
 
 The Dashboard fixture runs with a temporary profile, synthetic session IPC and an offline catalog. It loads the desktop renderer and preload with the host content security policy. The default checks use a generated marker plugin and need no external package. They exercise install-only, enable, hide/show, failed mount, trusted update, title privacy, disable/re-enable and safe mode. Verify the native grid and token breakdown remain usable, and no foreground demand survives a failed or hidden mount.
 
-For an optional local check of a reviewed `session-turns` 0.1.2 package matching the Chinese display labels in the fixture, run from the checkout in a graphical session. This command trusts and executes the supplied package. Use only a reviewed build. On Windows PowerShell, for example,
+#### Using Session turns on another device
 
-```powershell
-$env:ELECTRON_RUN_AS_NODE = $null
-$env:TM_PLUGIN_EVIDENCE = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
-.\node_modules\.bin\electron.cmd scripts/test-plugin-trusted-dashboard.cjs --package .\session-turns.tmplugin --asar .\dist\win-unpacked\resources\app.asar --force-device-scale-factor=1.25
-```
+1. Run the desktop app built from this branch. The plugin requires the `dashboard.session.detail` target.
+2. In the plugin manager, import [session-turns.tmplugin](../../session-turns.tmplugin) from the repository root. Check the source and version (0.2.0) before trusting and enabling it. Installing alone leaves it disabled.
+3. Open a local Codex session in the Dashboard. Look for **Session turns** (逐轮明细) below the token breakdown.
 
-Omit `--asar` to test source files. With `--asar`, the local Electron runner loads the archive’s runtime, preload and Dashboard assets. The test harness still supplies session data and the file picker result. Verify the installed application and its launch path separately. Use a fresh evidence directory per run and repeat at 1.5 scale. The package check saves drawer-only PNGs and a JSON summary when `TM_PLUGIN_EVIDENCE` is set.
+The desktop app starts without the plugin. Pulling the repository does not install or enable plugins on a new device. No Electron test command is required for normal use.
+
+#### Optional package validation for developers
+
+For a separate integration check, pass a reviewed local package path to `scripts/test-plugin-trusted-dashboard.cjs` with `--package`. The fixture trusts and executes that package. Run in a graphical session with synthetic data. Omit `--asar` to check source files or use it to select the packaged archive. Verify the installed application separately. Set `TM_PLUGIN_EVIDENCE` to a fresh directory for drawer screenshots and a JSON summary. Check both 1.25 and 1.5 display scales.
 
 Check the [session detail target](author-ui-options.md#desktop-dashboard-session-detail) by opening the group, selecting the main session and expanding one of two equal-time, equal-title rows. Switch between time and usage sorting with the keyboard. Compare totals, tool names, reply order, partial prices and missing usage with the main session view. Scroll to the final reply in the 105-call exchange and verify the group return control keeps its height. Turn off titles, return to the group and switch members while a request is pending. Only the selected member should remain visible. Check both themes and the narrow layout for clipped prices, horizontal overflow or nested scrollbars.
 
