@@ -54,6 +54,13 @@ prefixes in order, then the fork's own records. Ignore later parent pages
 and retain the fork's own identity. Conflicting or incomplete evidence leaves
 the automatic selection unbound.
 
+Only the context bar analysis worker opts into segmented replay above
+128 MiB. It yields during compaction discovery, replay and checkpoint
+verification. Progress messages carry no usage or identity. Switching
+sessions cancels an active read. The worker rechecks the binding and
+file versions before publishing. Ordinary appends can reuse verified
+progress. Header, page, decompression and record limits still apply.
+
 Background samples cannot nominate a new automatic session. Keep the
 foreground selection proof and verify its native ID before analyzing a
 background transcript. Keep explicit manual pins separate. The main process

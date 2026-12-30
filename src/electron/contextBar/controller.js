@@ -135,6 +135,18 @@ function createContextBarController({ electron, onState, platform = process.plat
   /** @param {{type:string,analysis?:Analysis,fingerprint?:string,confirmedId?:string,confirmedProof?:string,costProof?:string,reason?:string}} message */
   function receive(message) {
     if (!busy) return;
+    if (message.type === 'progress') {
+      // The worker still owns this request. A stalled slice times out just
+      // like a normal sample. No intermediate reading reaches the renderer.
+      clearTimeout(timer);
+      timer = setTimeout(failure, 30000);
+      if (analysis) {
+        analysis = null;
+        status = 'loading';
+        publish();
+      }
+      return;
+    }
     if (message.type === 'source') {
       if (sourceFingerprint || !message.fingerprint || !/^[a-f0-9]{64}$/.test(message.fingerprint)) return failure();
       sourceFingerprint = message.fingerprint;

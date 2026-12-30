@@ -51,10 +51,10 @@ function invalidate() {
  * Always re-resolve before reading any content, including after an append.
  * @param {Parameters<Source['resolve']>[0] & {sourceFingerprint?:string,expectedId?:string,expectedProof?:string,confirm?:boolean,revalidate?:boolean}} selection
  */
-function sample(selection) {
+function* sample(selection) {
   // No index or header read until main has pinned this source generation.
   // On replacement, retry root discovery only, so restoring the junction works.
-  source ??= createPinnedBindingResolver(workerData);
+  source ??= createPinnedBindingResolver(workerData, true);
   if (!source) return { type: 'missing' };
   if (!selection.sourceFingerprint) return { type: 'source', fingerprint: source.fingerprint };
   if (selection.sourceFingerprint !== source.fingerprint) {
@@ -93,8 +93,9 @@ function sample(selection) {
   }
   // A parked checkpoint is never evidence of a binding. Only an automatic
   // selection freshly resolved under this worker's pinned roots may use it.
-  const analysis = analyzer.analyze({ ...hit, leafVersion: resolved.leafVersion },
-    hit.mode === 'auto' ? resolved.proof : undefined);
+  const input = { ...hit, leafVersion: resolved.leafVersion };
+  const proof = hit.mode === 'auto' ? resolved.proof : undefined;
+  const analysis = hit.segmented ? yield* analyzer.batches(input, proof) : analyzer.analyze(input, proof);
   // An append during a cold read can leave useful verified progress in B3.
   // Keep that progress, withhold the result, and re-resolve on the next poll.
   current = analysis ? { hit, stat, checked: now } : null;
@@ -105,7 +106,7 @@ function sample(selection) {
   }
   // The index or the candidate set can change while tokenizing a long
   // transcript even if the file handle itself remained stable.
-  if (current && performance.now() - now > 500) {
+  if (current && (hit.segmented || performance.now() - now > 500)) {
     const confirmed = resolve(selection);
     const state = confirmed ? change(current, confirmed, statFile(confirmed)) : 'replace';
     if (state !== 'same') {
@@ -122,7 +123,36 @@ function sample(selection) {
   } : {}) };
 }
 
+// Keep only one request in flight. A yield renews the main-process watchdog
+// without publishing partial usage or re-enumerating the source each time.
+/** @type {ReturnType<typeof sample>|null} */
+let active = null;
+/** @param {ReturnType<typeof sample>} job */
+function advance(job) {
+  if (active !== job) return;
+  try {
+    const step = job.next();
+    if (step.done) {
+      active = null;
+      parentPort?.postMessage(step.value);
+      return;
+    }
+    parentPort?.postMessage({ type:'progress' });
+    setImmediate(() => advance(job));
+  } catch (_) {
+    active = null;
+    clearAnalysis();
+    parentPort?.postMessage({ type: 'missing' });
+  }
+}
+
 parentPort?.on('message', request => {
+  if (active) {
+    // Run the generator's finally blocks to close all pinned files.
+    active.return({ type:'missing' });
+    active = null;
+    clearAnalysis();
+  }
   if (request.type === 'clear') {
     if (current && current.hit.mode === 'auto') analyzer.park();
     else analyzer.clear();
@@ -132,9 +162,6 @@ parentPort?.on('message', request => {
     source?.resolve({});
     return;
   }
-  try { parentPort?.postMessage(sample(request)); }
-  catch (_) {
-    clearAnalysis();
-    parentPort?.postMessage({ type: 'missing' });
-  }
+  active = sample(request);
+  advance(active);
 });

@@ -16,14 +16,30 @@ const ROW_LIMIT = 16 * 1024 * 1024;
 const REPLAY_CHUNK = 256 * 1024;
 const decoder = new TextDecoder('utf8', { fatal: true });
 
+/** @typedef {(bytes:number)=>boolean} Budget */
+// Charge bytes even when a single oversized record contains no newline.
+// Also yield between CPU-heavy records. Never split a tokenizer call.
+function sliceBudget() {
+  let bytes = 0;
+  let deadline = performance.now() + 40;
+  return (/** @type {number} */ consumed) => {
+    bytes += consumed;
+    if (bytes < 4 * 1024 * 1024 && performance.now() < deadline) return false;
+    bytes = 0;
+    deadline = performance.now() + 40;
+    return true;
+  };
+}
+
 // No carry buffer survives a refresh. Resume at the last committed newline,
 // even when a partial record ends in the middle of a multi-byte character.
 /** @param {Source} fd @param {number} start @param {number} end @param {number} chunkSize
- * @param {import('node:crypto').Hash|null} [digest] */
-function* records(fd, start, end, chunkSize, digest) {
+ * @param {import('node:crypto').Hash|null} [digest] @param {Budget} [pause] */
+function* records(fd, start, end, chunkSize, digest, pause) {
   /** @type {Buffer[]} */
   let parts = [];
   let size = 0;
+  let lines = 0;
   for (let pos = start; pos < end; pos += chunkSize) {
     const chunk = read(fd, pos, Math.min(chunkSize, end - pos));
     digest?.update(chunk);
@@ -35,10 +51,12 @@ function* records(fd, start, end, chunkSize, digest) {
       if (nl < 0) break;
       const bytes = size > ROW_LIMIT ? null : parts.length === 1 ? slice : Buffer.concat(parts);
       yield { bytes, next: pos + nl + 1 };
+      if (pause && (size >= 4096 || ++lines % 64 === 0) && pause(0)) yield null;
       parts = [];
       size = 0;
       offset = nl + 1;
     }
+    if (pause?.(chunk.length)) yield null;
   }
 }
 
@@ -72,10 +90,12 @@ const MAX_BYTES = 1024 * 1024;
 
 // A top-level durable compaction unconditionally resets the prompt.
 // A missed hint costs extra tokenization; a nested label must never cut history.
-/** @param {Source} fd @param {number} start @param {number} end */
-function lastCompaction(fd, start, end) {
+/** @param {Source} fd @param {number} start @param {number} end @param {Budget} [pause] */
+function* lastCompaction(fd, start, end, pause) {
   let cutoff = 0;
-  for (const { bytes, next } of records(fd, start, end, REPLAY_CHUNK)) {
+  for (const row of records(fd, start, end, REPLAY_CHUNK, null, pause)) {
+    if (!row) { yield; continue; }
+    const { bytes, next } = row;
     if (!bytes?.includes('"compacted"')) continue;
     try {
       if (JSON.parse(decoder.decode(bytes))?.type === 'compacted') cutoff = next;
@@ -88,20 +108,23 @@ const skipCount = () => 0;
 
 /** @param {Cache['history']} history @param {Source} fd @param {number} start @param {number} end
  * @param {{range?:import('./binding').Prefix, prefixes?:import('./binding').Prefix[]}} [cold]
- * @param {Cache['digest']} [digest] */
-function replay(history, fd, start, end, cold, digest) {
+ * @param {Cache['digest']} [digest] @param {Budget} [pause]
+ * @returns {Generator<void,number,unknown>} */
+function* replay(history, fd, start, end, cold, digest, pause) {
   // On cold reads still replay every event for activity, receipts and model
   // changes. Only skip token counts that a later reset will discard.
   const count = history.count;
   const { range, prefixes } = cold ?? {};
   const scan = cold && count !== skipCount && (prefixes?.length || end - start > REPLAY_CHUNK);
-  let cutoff = scan ? lastCompaction(fd, start, end) : 0;
+  let cutoff = scan ? yield* lastCompaction(fd, start, end, pause) : 0;
   if (cutoff) history.count = skipCount;
-  for (const prefix of prefixes ?? []) inherit(history, prefix);
+  for (const prefix of prefixes ?? []) yield* inherit(history, prefix, pause);
   if (prefixes?.length && history.context) history.meterStatus = 'inherited';
   let offset = start;
   let ordinal = range?.first ?? 0;
-  for (const { bytes, next } of records(fd, start, end, REPLAY_CHUNK, digest)) {
+  for (const row of records(fd, start, end, REPLAY_CHUNK, digest, pause)) {
+    if (!row) { yield; continue; }
+    const { bytes, next } = row;
     offset = next;
     if (range && ordinal >= range.limit) throw new Error('Parent exceeds inherited ordinal');
     if (!bytes) {
@@ -128,6 +151,9 @@ function replay(history, fd, start, end, cold, digest) {
       cutoff = 0;
     }
     history.apply(record, range?.ancestor);
+    if (pause && (history.turns.length > 65536 || history.echoes.size > 65536)) {
+      throw new Error('History state budget exceeded');
+    }
   }
   if (cutoff) throw new Error('Compaction changed during replay');
   if (range && ordinal !== range.limit) throw new Error('Incomplete inherited range');
@@ -136,13 +162,15 @@ function replay(history, fd, start, end, cold, digest) {
 
 // Replay each inherited range once on a cold read. The next page's header
 // specifies the cutoff; the rest of its parent belongs to a discarded tail.
-/** @param {Cache['history']} history @param {import('./binding').Prefix} prefix */
-function inherit(history, prefix) {
+/** @param {Cache['history']} history @param {import('./binding').Prefix} prefix
+ * @param {Budget} [pause] @returns {Generator<void,void,unknown>} */
+function* inherit(history, prefix, pause) {
   if (version(localStat(prefix.file)) !== prefix.version) throw new Error('Changed parent');
   const fd = fs.openSync(prefix.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     if (version(fs.fstatSync(fd, { bigint: true })) !== prefix.version ||
-        replay(history, transcriptSource(prefix.file,fd), prefix.start, prefix.end, { range: prefix }) !== prefix.end) throw new Error('Incomplete parent');
+        (yield* replay(history, transcriptSource(prefix.file,fd), prefix.start, prefix.end,
+          { range: prefix }, null, pause)) !== prefix.end) throw new Error('Incomplete parent');
   } finally { fs.closeSync(fd); }
 }
 
@@ -187,11 +215,13 @@ function createContextAnalyzer(options = {}) {
 
   // After time away an in-place rewrite can keep both the header and the
   // last 4 KiB. Verify the entire old leaf before applying any delta.
-  /** @param {number} fd @param {number} start @param {Checkpoint} saved */
-  function restore(fd, start, saved) {
+  /** @param {number} fd @param {number} start @param {Checkpoint} saved @param {Budget} [pause] */
+  function* restore(fd, start, saved, pause) {
     const digest = createHash('sha256');
     for (let pos = start; pos < saved.size; pos += REPLAY_CHUNK) {
-      digest.update(read(fd, pos, Math.min(REPLAY_CHUNK, saved.size - pos)));
+      const length = Math.min(REPLAY_CHUNK, saved.size - pos);
+      digest.update(read(fd, pos, length));
+      if (pause?.(length)) yield;
     }
     if (digest.copy().digest('hex') !== saved.checksum) return null;
     // Only deserialize our own in-memory bytes. Restore the class methods
@@ -204,8 +234,8 @@ function createContextAnalyzer(options = {}) {
     return {history,digest};
   }
 
-  /** @param {number} fd @param {Hit} hit @param {string} expected @param {string} proof */
-  function refresh(fd, { file, nativeSessionId, prefixes, leafVersion }, expected, proof) {
+  /** @param {number} fd @param {Hit} hit @param {string} expected @param {string} proof @param {Budget} [pause] */
+  function* refresh(fd, { file, nativeSessionId, prefixes, leafVersion }, expected, proof, pause) {
     if (leafVersion && expected !== leafVersion) throw new Error('Changed continuation');
     const stat = fs.fstatSync(fd, { bigint: true });
     if (version(stat) !== expected) throw new Error('Changed file');
@@ -224,7 +254,7 @@ function createContextAnalyzer(options = {}) {
       parked.delete(proof);
       if (saved && source === fd && saved.identity === identity &&
           (size > saved.size || (size === saved.size && expected === saved.version))) {
-        const prior = restore(fd,header.next,saved);
+        const prior = yield* restore(fd,header.next,saved,pause);
         if (prior) cache = { ...prior, file, identity, proof, version:saved.version, size:saved.size,
           offset:saved.size, anchor:anchor(fd,saved.size), stagedTail:false };
       }
@@ -242,7 +272,7 @@ function createContextAnalyzer(options = {}) {
     const { history } = cache;
     if (cache.version !== expected) {
       cache.anchor = anchor(source, size);
-      cache.offset = replay(history, source, cache.offset, size, cache.version ? undefined : { prefixes }, cache.digest);
+      cache.offset = yield* replay(history, source, cache.offset, size, cache.version ? undefined : { prefixes }, cache.digest, pause);
       if (cache.offset !== size) cache.digest = null;
       // A valid final object need not have a trailing newline. If it grows,
       // rebuild instead of applying that provisional record a second time.
@@ -271,19 +301,29 @@ function createContextAnalyzer(options = {}) {
     return history.result(Number(stat.mtimeMs));
   }
 
-  /** @param {Hit} hit @param {string} [proof] */
-  function analyze(hit, proof = '') {
+  /** @param {Hit} hit @param {string} [proof] @param {Budget} [pause] */
+  function* steps(hit, proof = '', pause) {
     try {
       const expected = version(localStat(hit.file));
       const fd = fs.openSync(hit.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-      try { return refresh(fd, hit, expected, proof); }
+      try { return yield* refresh(fd, hit, expected, proof, pause); }
       finally { fs.closeSync(fd); }
     } catch (_) {
       clear();
       return null;
     }
   }
-  return { analyze, clear, park };
+  /** @param {Hit} hit @param {string} [proof] */
+  function analyze(hit, proof) {
+    const result = steps(hit, proof).next();
+    return result.done ? result.value : null;
+  }
+
+  /** @param {Hit} hit @param {string} [proof] */
+  function batches(hit, proof) {
+    return steps(hit, proof, sliceBudget());
+  }
+  return { analyze, batches, clear, park };
 }
 
 module.exports = { createContextAnalyzer };

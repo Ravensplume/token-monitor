@@ -798,7 +798,7 @@ test('reads a compressed tip and compressed ancestors using decoded byte boundar
 });
 
 test('a cold history exceeding the replay budget is rejected before tokenization',t=>{
-  const { index,rollout,resolve }=fixture(t);
+  const { home,index,rollout,resolve }=fixture(t);
   index(indexRow(A,'large'));
   const file=rollout(name(A),page()+question('x'.repeat(16384)));
   const actual=fs.lstatSync(file,{bigint:true});
@@ -811,6 +811,13 @@ test('a cold history exceeding the replay budget is rejected before tokenization
     });
   }
   assert.equal(resolve(signal('large')),null);
+  assert.equal(resolve({...signal('large'),segmented:true}),null);
+  const capable=createPinnedBindingResolver({env:{CODEX_HOME:home}},true);
+  assert.equal(capable.resolve(signal('large')).segmented,true);
+  assert.equal(capable.resolve(signal('large','other')),null);
+  assert.equal(capable.resolve({lock:{sessionId:name(A),nativeSessionId:A}}).segmented,true);
+  index(indexRow(A,'large')+indexRow(B,'large'));
+  assert.equal(capable.resolveWithReason(signal('large')).reason,'ambiguous');
 });
 
 test('a valid 33-page chain uses a bounded header budget and caches only verified metadata',t=>{

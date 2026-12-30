@@ -639,6 +639,37 @@ test('a conflict retracts old numbers and only exposes the reason until recovery
   assert.doesNotMatch(JSON.stringify(c.last()), /private/);
 });
 
+test('segmented progress extends only the current read and never publishes a partial result', t => {
+  const c = fixture(t);
+  c.configure(enabled);
+  c.send();
+  c.tick(150);
+  const [worker] = c.workers;
+  for (let i = 0; i < 36; i++) {
+    c.send();
+    c.tick(1000);
+    if (i % 10 === 0) worker.reply({ type:'progress', analysis:result.analysis });
+  }
+  assert.equal(c.last().status,'loading');
+  assert.equal(c.last().analysis,null);
+  assert.equal(worker.messages.length,1);
+  assert.ok(!worker.terminated);
+  c.send({...frame,windowId:'11:24'});
+  assert.ok(worker.terminated);
+  c.tick(150);
+  worker.reply({type:'progress'});
+  worker.reply();
+  assert.equal(c.last().analysis,null);
+  const next = c.workers.at(-1);
+  next.reply({type:'progress'});
+  for (let i = 0; i < 30; i++) {
+    c.send({...frame,windowId:'11:24'});
+    c.tick(1000);
+  }
+  assert.ok(next.terminated);
+  assert.equal(c.last().status,'error');
+});
+
 test('switching windows or binding, losing focus and returning never republish stale replies', t => {
   const c = fixture(t);
   c.configure(enabled);

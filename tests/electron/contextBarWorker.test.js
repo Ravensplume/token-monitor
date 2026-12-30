@@ -368,6 +368,74 @@ if (!isMainThread) {
     assert.equal(back.analysis.activity.workMs,5000);
     check(back.analysis,2);
   });
+  test('large paginated local history yields, verifies and resumes without exposing partial readings', async t => {
+    const root = workspace(t);
+    const file = fixture(root);
+    const head = row('session_meta', { id, session_id:id, history_mode:'paginated', cwd:'C:\\Demo' });
+    const first = row('event_msg', {type:'task_complete',duration_ms:43,turn_id:'prior'});
+    const reset = row('compacted', {replacement_history:[{type:'message',role:'user',content:'Hello world'}]});
+    fs.writeFileSync(file,head + first + question.repeat(3));
+    // Keep the fixture small in memory and span both read and yield boundaries.
+    const block = Buffer.from(row('event_msg',{type:'noop', padding:'x'.repeat(1024*1024)}));
+    const fd = fs.openSync(file,'a');
+    try { for(let i=0;i<201;i++) fs.writeFileSync(fd,block); }
+    finally { fs.closeSync(fd); }
+    fs.appendFileSync(file,reset+question);
+    const {worker,counts} = probe(t,root);
+    const request = {type:'sample',binding,confirm:true};
+    async function run(onFirst) {
+      let pauses = 0;
+      worker.postMessage(request);
+      for (;;) {
+        const [reply] = await once(worker, 'message', {signal:AbortSignal.timeout(10000)});
+        if (reply.type === 'source') {
+          request.sourceFingerprint = reply.fingerprint;
+          worker.postMessage(request);
+        } else if (reply.type === 'progress') {
+          assert.deepEqual(reply,{type:'progress'});
+          if (++pauses === 1) onFirst?.();
+        } else return {reply, pauses};
+      }
+    }
+    const start=performance.now();
+    const cold=await run();
+    assert.equal(cold.reply.type,'result');
+    assert.ok(cold.pauses>1);
+    check(cold.reply.analysis,4);
+    assert.equal(cold.reply.analysis.activity.workMs,43);
+    assert.equal(cold.reply.analysis.activity.compactions,1);
+    const before=counts[3];
+    const loaded=performance.now();
+    fs.appendFileSync(file,question);
+    const delta=await run();
+    check(delta.reply.analysis,6);
+    assert.equal(counts[3]-before,1);
+    t.diagnostic(`201 MiB, cold ${Math.round(loaded-start)} ms, ${cold.pauses} yields, append ${Math.round(performance.now()-loaded)} ms`);
+    worker.postMessage({type:'clear'});
+    const restored=await run();
+    assert.ok(restored.pauses>1);
+    check(restored.reply.analysis,6);
+    assert.equal(counts[3]-before,1);
+    worker.postMessage({type:'clear'});
+    const raced=await run(()=>fs.appendFileSync(file,question));
+    assert.deepEqual(raced.reply,{type:'retry'});
+    check((await run()).reply.analysis,8);
+    worker.postMessage({type:'clear'});
+    const revoked=await run(()=>fs.writeFileSync(path.join(root,'session_index.jsonl'),''));
+    assert.equal(revoked.reply.type,'retry');
+    assert.equal(revoked.reply.analysis,undefined);
+    assert.equal((await run()).reply.type,'missing');
+    fs.writeFileSync(path.join(root,'session_index.jsonl'),JSON.stringify({id,thread_name:'Synthetic'})+'\n');
+    const cancelled=await run(()=>{
+      worker.postMessage({type:'clear'});
+      worker.postMessage({...request,binding:{...binding,titleHash:digest('Other')}});
+    });
+    assert.ok(cancelled.pauses>0);
+    assert.equal(cancelled.reply.type,'missing');
+    assert.equal(cancelled.reply.analysis,undefined);
+    fs.writeFileSync(file,head+question);
+    check((await run()).reply.analysis,2);
+  });
   test('isolated worker handles append, truncation, disappearance and verified recovery', async t => {
     await exerciseWorker(workspace(t));
   });

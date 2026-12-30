@@ -31,7 +31,7 @@ const PROJECTLESS_GROUP = digest('临时会话');
 /** @typedef {Verified|{hit:null,reason?:BindingReason}} Resolution */
 class AmbiguousTitle extends Error {}
 /** @typedef {{file:string,version:string,start:number,end:number,first:number,limit:number,ancestor?:boolean}} Prefix */
-/** @typedef {{mode:'auto'|'locked', file:string, sessionId:string, nativeSessionId:string, prefixes?:Prefix[], leafVersion?:string}} Bound */
+/** @typedef {{mode:'auto'|'locked', file:string, sessionId:string, nativeSessionId:string, prefixes?:Prefix[], leafVersion?:string, segmented?:true}} Bound */
 /** @typedef {Map<string,{version:string, titleHash:string, ids:Set<string>}>} IndexCache */
 /** @typedef {{index:string, dirs:string[], ids:Set<string>, files:string[], forkPages:(id:string)=>(thread:string)=>Page|null, evidence:import('./currentRollout').Evidence}} Group */
 /** @typedef {{stamps:[string,string,boolean][], groups:Group[], readPage:(file:string)=>Page}} Discovery */
@@ -504,8 +504,9 @@ function autoSession(pages, forkPages, evidence) {
     prefixes,leafVersion:tip.version };
 }
 
-/** @param {Discovery} snapshot @param {NonNullable<ReturnType<typeof selection>>} target @returns {Verified|null} */
-function verify(snapshot, target) {
+/** @param {Discovery} snapshot @param {NonNullable<ReturnType<typeof selection>>} target
+ * @param {boolean} segmented @returns {Verified|null} */
+function verify(snapshot, target, segmented) {
   /** @type {Verified|null} */
   let result = null;
   const seen = new Set();
@@ -530,14 +531,15 @@ function verify(snapshot, target) {
       if (target.follow && target.proof !== proof) return null;
       if (target.id && !target.follow) {
         if (result || pages.length !== 1) return null;
-        result = { hit: { mode: 'locked', file, sessionId, nativeSessionId: id }, proof, child,
+        result = { hit: { mode: 'locked', file, sessionId, nativeSessionId: id,
+          ...(segmented && pages[0].size - pages[0].start > MAX_REPLAY_BYTES ? { segmented:true } : {}) }, proof, child,
           costProof: pageProof([sessionId]), leafVersion: pages[0].version };
         continue;
       }
       if (target.follow && !pages.some(p => p.sessionId === target.sessionId)) return null;
       if (!sessionId.includes(id) || typeof cwd !== 'string' || !path.win32.isAbsolute(cwd)) return null;
       if (child && pages.length === 1) continue;
-      if (!target.id && target.projectHash !== null && digest(path.win32.basename(cwd)) !== target.projectHash) {
+      if (target.id === undefined && target.projectHash !== null && digest(path.win32.basename(cwd)) !== target.projectHash) {
         if (snapshot.groups.length !== 1 || ids.size !== 1 ||
             !matchesMovedProject(snapshot, index, id, target.projectHash, target.pageVerified === true)) continue;
       }
@@ -545,7 +547,15 @@ function verify(snapshot, target) {
       if (!candidate) throw new Error('History not verified');
       const leaf = pages.find(p => p.file === candidate.file);
       const inherited = candidate.prefixes?.reduce((sum,p)=>sum+p.end-p.start,0) ?? 0;
-      if (!leaf || inherited + leaf.size - leaf.start > MAX_REPLAY_BYTES) throw new Error('Replay budget exceeded');
+      if (!leaf) throw new Error('Missing leaf');
+      const length = inherited + leaf.size - leaf.start;
+      if (!Number.isSafeInteger(length) || length < 0) throw new Error('Invalid replay length');
+      if (length > MAX_REPLAY_BYTES) {
+        // Only the dedicated analysis worker can yield during replay. Header,
+        // page count and decompression budgets still apply during discovery.
+        if (!segmented) throw new Error('Replay budget exceeded');
+        candidate.segmented = true;
+      }
       if (result) return null;
       result = { hit: target.follow ? { ...candidate, mode: 'locked' } : candidate,
         proof, child, costProof: pageProof(pages.map(p => p.sessionId)), leafVersion: leaf.version };
@@ -559,9 +569,10 @@ function verify(snapshot, target) {
  * foreground/generation checks, lock lifetime and invalidation on source change.
  * Never send the resolved path to a renderer. Recheck the ID on analyzer open.
  * @param {{homeDir?:string,env?:NodeJS.ProcessEnv,customScanPaths?:object}} [options]
+ * @param {boolean} [segmented] Internal worker capability, never taken from a selection.
  * @returns {{fingerprint:string,resolve:(request:Request)=>Bound|null,resolveWithReason:(request:Request)=>Resolution}|null}
  */
-function createPinnedBindingResolver(options = {}) {
+function createPinnedBindingResolver(options = {}, segmented = false) {
   /** @type {ReturnType<typeof pinRoots>} */
   let roots;
   try { roots = pinRoots(codexSessionHomes(options)); }
@@ -580,7 +591,7 @@ function createPinnedBindingResolver(options = {}) {
         return { hit: null };
       }
       const snapshot = discover(roots.homes, target, cache, cachedPages);
-      const result = verify(snapshot, target);
+      const result = verify(snapshot, target, segmented);
       // An unmatched title in another home can hide a copy of this same
       // accounting key. Keep the verified context, but withhold its price.
       if (result && !target.id && roots.homes.length > 1) {

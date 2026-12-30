@@ -587,6 +587,58 @@ test('cold replay counts only the surviving prompt, keeping work, receipts and r
   assert.equal(read().total, 12);
 });
 
+test('segmented replay preserves whole UTF-8 rows, partial tails and rollback state', t => {
+  const {hit,append}=fixture(t,[meta(),user('first'),user('跨'.repeat(1500000)),tokens()]);
+  const analyzer=createContextAnalyzer({count:length});
+  function batch() {
+    const job=analyzer.batches(hit,'proof');
+    let step=job.next(), pauses=0;
+    while (!step.done) {
+      assert.equal(step.value,undefined);
+      pauses++;
+      step=job.next();
+    }
+    const cold=createContextAnalyzer({count:length}).analyze(hit);
+    assert.deepEqual(step.value,cold);
+    return pauses;
+  }
+  assert.ok(batch()>=2);
+  const last=Buffer.from(lines([user('尾')]));
+  const split=last.indexOf(Buffer.from('尾'))+1;
+  fs.appendFileSync(hit.file,last.subarray(0,split));
+  batch();
+  fs.appendFileSync(hit.file,last.subarray(split));
+  batch();
+  append([event('thread_rolled_back',{num_turns:2}),user('next')]);
+  batch();
+});
+
+test('segmented reads reject a changed parent and an oversized row cannot suppress all yields', t => {
+  const {hit}=fixture(t,[meta(),user('after')]);
+  const parent=path.join(path.dirname(hit.file),'parent.jsonl');
+  fs.writeFileSync(parent,lines([event('task_complete',{turn_id:'a',duration_ms:25}),
+    item({type:'reasoning',encrypted_content:'x'.repeat(5*1024*1024)})]));
+  const stat=fs.lstatSync(parent,{bigint:true});
+  const { fingerprint }=require('../../src/electron/contextBar/binding');
+  hit.prefixes=[{file:parent,version:fingerprint(stat),start:0,end:Number(stat.size),first:0,limit:2}];
+  const analyzer=createContextAnalyzer({count:length});
+  const job=analyzer.batches(hit);
+  assert.equal(job.next().done,false);
+  fs.appendFileSync(parent,'\n');
+  let step;
+  do { step=job.next(); } while (!step.done);
+  assert.equal(step.value,null);
+  delete hit.prefixes;
+  const block=Buffer.alloc(1024*1024,120);
+  for(let i=0;i<17;i++) fs.appendFileSync(hit.file,block);
+  fs.appendFileSync(hit.file,'\n'+lines([replacement([message('user','valid')])]));
+  const next=analyzer.batches(hit);
+  let pauses=0;
+  while (!(step=next.next()).done) pauses++;
+  assert.ok(pauses>=8);
+  assert.equal(step.value.total,5);
+});
+
 test('a nested compaction label cannot discard live prompt text', t => {
   const { read } = fixture(t, [meta(), user('a'.repeat(300000)),
     event('notice', { nested: { type: 'compacted' } }), user('now')]);
