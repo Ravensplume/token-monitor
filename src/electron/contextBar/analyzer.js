@@ -15,6 +15,7 @@ const HEADER_LIMIT = 8 * 1024 * 1024;
 const ROW_LIMIT = 16 * 1024 * 1024;
 const REPLAY_CHUNK = 256 * 1024;
 const decoder = new TextDecoder('utf8', { fatal: true });
+const IMAGE_KEY = Buffer.from('"image_url"');
 
 /** @typedef {(bytes:number)=>boolean} Budget */
 // Charge bytes even when a single oversized record contains no newline.
@@ -31,28 +32,95 @@ function sliceBudget() {
   };
 }
 
+// Match only literal JSON field names. The longest supported prefix is
+// shorter than the 128 bytes held across reads. Latin-1 is a reversible
+// byte mapping here, not the final UTF-8 decoding of the JSON record.
+function imageFilter() {
+  const prefix = /"image_url"[ \t\r]{0,16}:[ \t\r]{0,16}"data:image\/[a-zA-Z0-9.+-]{1,32};base64,/g;
+  const boundary = /[^A-Za-z0-9+/=]/g;
+  let carry = '';
+  let image = false;
+  return (/** @type {Buffer} */ bytes, /** @type {boolean} */ final) => {
+    // No candidate key in this block, including one straddling the next
+    // boundary. Keep the existing zero-copy path for ordinary large text.
+    if (!carry && !image && (!bytes.includes(34) ||
+        ((final || !bytes.subarray(-128).includes(34)) && !bytes.includes(IMAGE_KEY)))) return bytes;
+    const input = carry + bytes.toString('latin1');
+    const stop = final ? input.length : Math.max(0, input.length - 128);
+    let pos = 0;
+    const keep = [];
+    while (pos < input.length) {
+      if (image) {
+        // Keep the closing quote and every non-base64 byte. A malformed
+        // escape, control byte or invalid UTF-8 must still fail validation.
+        boundary.lastIndex = pos;
+        const end = boundary.exec(input);
+        if (!end) { pos = input.length; break; }
+        pos = end.index;
+        image = false;
+      }
+      if (pos >= stop) break;
+      prefix.lastIndex = pos;
+      const match = prefix.exec(input);
+      if (!match || match.index >= stop) {
+        keep.push(input.slice(pos, stop));
+        pos = stop;
+        break;
+      }
+      keep.push(input.slice(pos, prefix.lastIndex));
+      pos = prefix.lastIndex;
+      image = true;
+    }
+    carry = input.slice(pos);
+    return Buffer.from(keep.join(''), 'latin1');
+  };
+}
+
 // No carry buffer survives a refresh. Resume at the last committed newline,
 // even when a partial record ends in the middle of a multi-byte character.
 /** @param {Source} fd @param {number} start @param {number} end @param {number} chunkSize
- * @param {import('node:crypto').Hash|null} [digest] @param {Budget} [pause] */
-function* records(fd, start, end, chunkSize, digest, pause) {
+ * @param {Cache|null} [cache] @param {Budget} [pause]
+ * @param {boolean} [body] Only project body records. Header identity always uses raw bytes. */
+function* records(fd, start, end, chunkSize, cache, pause, body = false) {
   /** @type {Buffer[]} */
   let parts = [];
   let size = 0;
   let lines = 0;
+  let filter = null;
+  let digest = cache?.digest;
   for (let pos = start; pos < end; pos += chunkSize) {
     const chunk = read(fd, pos, Math.min(chunkSize, end - pos));
-    digest?.update(chunk);
+    if (digest && cache) {
+      // Hash original bytes, including images. Only commit through the last
+      // newline. A partial suffix will be read again on the next refresh.
+      const cut = chunk.lastIndexOf(10) + 1;
+      if (cut) {
+        digest.update(chunk.subarray(0, cut));
+        cache.digest = digest;
+      }
+      if (cut < chunk.length) {
+        if (digest === cache.digest) digest = digest.copy();
+        digest.update(chunk.subarray(cut));
+      }
+    }
     for (let offset = 0; offset < chunk.length;) {
       const nl = chunk.indexOf(10, offset);
-      const slice = chunk.subarray(offset, nl < 0 ? chunk.length : nl);
-      size += slice.length;
-      if (size <= ROW_LIMIT) parts.push(slice);
+      const final = nl >= 0 || (body && pos + chunk.length === end);
+      if (size <= ROW_LIMIT) {
+        const slice = chunk.subarray(offset, nl < 0 ? chunk.length : nl);
+        if (body && !final && !filter) filter = imageFilter();
+        const piece = filter ? filter(slice, final) : slice;
+        size += piece.length;
+        if (size > ROW_LIMIT) parts = [];
+        else if (piece.length) parts.push(piece);
+      }
+      if (!final) break;
+      const bytes = size > ROW_LIMIT ? null : parts.length === 1 ? parts[0] : Buffer.concat(parts, size);
+      yield { bytes, next: nl < 0 ? end : pos + nl + 1, provisional: nl < 0 };
       if (nl < 0) break;
-      const bytes = size > ROW_LIMIT ? null : parts.length === 1 ? slice : Buffer.concat(parts);
-      yield { bytes, next: pos + nl + 1 };
       if (pause && (size >= 4096 || ++lines % 64 === 0) && pause(0)) yield null;
       parts = [];
+      filter = null;
       size = 0;
       offset = nl + 1;
     }
@@ -93,8 +161,9 @@ const MAX_BYTES = 1024 * 1024;
 /** @param {Source} fd @param {number} start @param {number} end @param {Budget} [pause] */
 function* lastCompaction(fd, start, end, pause) {
   let cutoff = 0;
-  for (const row of records(fd, start, end, REPLAY_CHUNK, null, pause)) {
+  for (const row of records(fd, start, end, REPLAY_CHUNK, null, pause, true)) {
     if (!row) { yield; continue; }
+    if (row.provisional) break;
     const { bytes, next } = row;
     if (!bytes?.includes('"compacted"')) continue;
     try {
@@ -108,9 +177,9 @@ const skipCount = () => 0;
 
 /** @param {Cache['history']} history @param {Source} fd @param {number} start @param {number} end
  * @param {{range?:import('./binding').Prefix, prefixes?:import('./binding').Prefix[]}} [cold]
- * @param {Cache['digest']} [digest] @param {Budget} [pause]
+ * @param {Cache|null} [cache] @param {Budget} [pause]
  * @returns {Generator<void,number,unknown>} */
-function* replay(history, fd, start, end, cold, digest, pause) {
+function* replay(history, fd, start, end, cold, cache, pause) {
   // On cold reads still replay every event for activity, receipts and model
   // changes. Only skip token counts that a later reset will discard.
   const count = history.count;
@@ -122,9 +191,22 @@ function* replay(history, fd, start, end, cold, digest, pause) {
   if (prefixes?.length && history.context) history.meterStatus = 'inherited';
   let offset = start;
   let ordinal = range?.first ?? 0;
-  for (const row of records(fd, start, end, REPLAY_CHUNK, digest, pause)) {
+  for (const row of records(fd, start, end, REPLAY_CHUNK, cache, pause, true)) {
     if (!row) { yield; continue; }
     const { bytes, next } = row;
+    if (row.provisional) {
+      // Apply a valid final object only on the leaf. Never advance its
+      // committed offset or park it. A later append rebuilds that state.
+      if (cache && bytes) {
+        let tail;
+        try { tail = JSON.parse(decoder.decode(bytes)); } catch { /* still being written */ }
+        if (tail && typeof tail.type === 'string') {
+          history.apply(tail);
+          cache.stagedTail = true;
+        }
+      }
+      break;
+    }
     offset = next;
     if (range && ordinal >= range.limit) throw new Error('Parent exceeds inherited ordinal');
     if (!bytes) {
@@ -272,19 +354,7 @@ function createContextAnalyzer(options = {}) {
     const { history } = cache;
     if (cache.version !== expected) {
       cache.anchor = anchor(source, size);
-      cache.offset = yield* replay(history, source, cache.offset, size, cache.version ? undefined : { prefixes }, cache.digest, pause);
-      if (cache.offset !== size) cache.digest = null;
-      // A valid final object need not have a trailing newline. If it grows,
-      // rebuild instead of applying that provisional record a second time.
-      if (cache.offset < size && size - cache.offset <= ROW_LIMIT) {
-        let tail;
-        const bytes = read(source,cache.offset,size-cache.offset);
-        try { tail = JSON.parse(decoder.decode(bytes)); } catch (_) { /* still being written */ }
-        if (tail && typeof tail.type === 'string') {
-          history.apply(tail);
-          cache.stagedTail = true;
-        }
-      }
+      cache.offset = yield* replay(history, source, cache.offset, size, cache.version ? undefined : { prefixes }, cache, pause);
       cache.size = size;
       cache.version = expected;
     }

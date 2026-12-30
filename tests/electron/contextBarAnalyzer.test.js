@@ -792,6 +792,126 @@ test('malformed or missing replacements disallow subsequent text until verified 
   }
 });
 
+// Write a large row in fixed blocks so the fixture does not preallocate the
+// full image or a second copy of the encoded JSON.
+function writeImages(file, record, sizes, newline = true) {
+  const parts = JSON.stringify(record).split('IMAGE_BYTES');
+  assert.equal(parts.length,sizes.length+1);
+  const block = Buffer.alloc(128*1024,65);
+  const fd = fs.openSync(file,'a');
+  try {
+    for (const [i,n] of sizes.entries()) {
+      fs.writeFileSync(fd,parts[i]);
+      for (let left=n;left>0;left-=block.length) fs.writeFileSync(fd,block.subarray(0,left));
+    }
+    fs.writeFileSync(fd,parts.at(-1)+(newline?'\n':''));
+  } finally { fs.closeSync(fd); }
+}
+
+const picture = () => ({ type:'input_image', image_url:'data:image/png;base64,IMAGE_BYTES' });
+function illustrated(n) {
+  const text = value => ({type:'input_text',text:value});
+  return {type:'message',role:'user',content:[text('左'),...Array.from({length:n},picture),text('右')]};
+}
+
+test('large inline images preserve the replacement, usage and exact activity across appends', t => {
+  const done = (turn_id,duration_ms) => event('task_complete',{turn_id,duration_ms});
+  const {hit,read,append}=fixture(t,[meta(),done('a',100),user('old')]);
+  writeImages(hit.file,item(illustrated(1)),[20595424]);
+  writeImages(hit.file,replacement([illustrated(4),message('assistant','ok')]),[117956,214892,10823224,20595424]);
+  writeImages(hit.file,item(illustrated(1)),[19612048]);
+  append([done('b',250),event('token_count',{info:{last_token_usage:{total_tokens:544595},model_context_window:800000}})]);
+  const value=read();
+  assert.equal(value.scope,'replacement');
+  assert.equal(value.counts.user,4);
+  assert.equal(value.counts.assistant,2);
+  assert.deepEqual(value.reasons,['image']);
+  assert.equal(value.context.contextTokens,544595);
+  assert.deepEqual(value.activity,{workMs:350,partialTime:false,compactions:1,partialCount:false});
+  append([event('thread_rolled_back',{num_turns:1}),user('new')]);
+  assert.equal(read().counts.user,5);
+  assert.deepEqual(read(),createContextAnalyzer({count:length}).analyze(hit));
+});
+
+test('split image prefix, escaped lookalike text and provisional EOF retain raw offsets', t => {
+  const {hit,read,append}=fixture(t,[meta()]);
+  const sample = item(illustrated(1));
+  const lookalike = '"image_url":"data:image/png;base64,AAAA"';
+  sample.payload.content[0].text = lookalike;
+  const gap = 256*1024 - Buffer.byteLength(JSON.stringify(sample).split('"image_url"')[0]) - 6;
+  sample.payload.content[0].text += 'x'.repeat(gap);
+  writeImages(hit.file,sample,[17*1024*1024],false);
+  const expected=gap+lookalike.length+1;
+  assert.equal(read().counts.user,expected);
+  assert.equal(read().counts.user,expected);
+  fs.appendFileSync(hit.file,'\n');
+  append([user('next')]);
+  assert.equal(read().counts.user,expected+4);
+  assert.deepEqual(read(),createContextAnalyzer({count:length}).analyze(hit));
+});
+
+test('partial image append, parked raw-byte identity and malformed input', t => {
+  let calls=0;
+  const {hit,analyzer}=fixture(t,[meta(),user('old')],s=>{calls++;return s.length;});
+  const parts=JSON.stringify(item(illustrated(1))).split('IMAGE_BYTES');
+  fs.appendFileSync(hit.file,parts[0]);
+  const at=fs.statSync(hit.file).size;
+  const block=Buffer.alloc(1024*1024,65);
+  for(let i=0;i<17;i++) fs.appendFileSync(hit.file,block);
+  const read=()=>analyzer.analyze(hit,'proof');
+  assert.equal(read().total,3);
+  fs.appendFileSync(hit.file,parts[1]+'\n');
+  assert.equal(read().total,5);
+  analyzer.park();
+  const old=calls;
+  assert.equal(read().total,5);
+  assert.equal(calls,old);
+  analyzer.park();
+  function patch(bytes,offset=4096) {
+    const fd=fs.openSync(hit.file,'r+');
+    try { fs.writeSync(fd,bytes,0,bytes.length,at+offset); }
+    finally { fs.closeSync(fd); }
+  }
+  patch(Buffer.from('B'));
+  fs.appendFileSync(hit.file,lines([user('more')]));
+  assert.equal(read().total,9);
+  assert.ok(calls>old+1,'rewriting omitted bytes must invalidate a parked checkpoint');
+  // An early non-base64 byte leaves more than 16 MiB of ordinary data.
+  patch(Buffer.from([0xff]));
+  assert.deepEqual(createContextAnalyzer({count:length}).analyze(hit).reasons,['limit']);
+  patch(Buffer.from('A'));
+  for (const invalid of [Buffer.from('\\q'),Buffer.from([0xff]),Buffer.from([0])]) {
+    patch(invalid,17*1024*1024-32);
+    const fresh=createContextAnalyzer({count:length}).analyze(hit);
+    assert.equal(fresh.scope,'unknown');
+    assert.deepEqual(fresh.reasons,['invalid']);
+    assert.equal(fresh.activity.partialCount,true);
+  }
+});
+
+test('inherited oversized image keeps its raw byte cutoff, ordinal and work time', t => {
+  const {hit,analyzer}=fixture(t,[meta(),user('next')]);
+  const file=path.join(path.dirname(hit.file),'prior.jsonl');
+  const entry=item(illustrated(1));
+  entry.ordinal=2;
+  writeImages(file,entry,[17*1024*1024]);
+  fs.appendFileSync(file,lines([event('task_complete',{turn_id:'one',duration_ms:45})]));
+  const end=fs.statSync(file).size;
+  fs.appendFileSync(file,lines([user('discarded tail')]));
+  const {fingerprint}=require('../../src/electron/contextBar/binding');
+  const version=fingerprint(fs.statSync(file,{bigint:true}));
+  hit.prefixes=[{file,version,start:0,end,first:2,limit:4}];
+  const next=analyzer.batches(hit);
+  let step,paused=0;
+  while (!(step=next.next()).done) paused++;
+  assert.ok(paused>1);
+  assert.equal(step.value.counts.user,6);
+  assert.equal(step.value.activity.workMs,45);
+  assert.equal(step.value.activity.partialTime,false);
+  hit.prefixes[0].first=1;
+  assert.equal(analyzer.analyze(hit),null);
+});
+
 test('oversized record invalidates prior history and resumes after a replacement', t => {
   const { read, append } = fixture(t, [meta(), user('before')]);
   append([item({ type: 'function_call_output', output: 'x'.repeat(16 * 1024 * 1024) })]);
